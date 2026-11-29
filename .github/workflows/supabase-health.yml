@@ -1,0 +1,35 @@
+name: Verificar Supabase
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '37 */8 * * *'
+  push:
+    branches: [main]
+    paths: ['.github/workflows/supabase-health.yml']
+
+permissions: {}
+
+jobs:
+  verificar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Consultar banco de dados
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          PGCONNECT_TIMEOUT: '15'
+          PGSSLMODE: require
+        run: |
+          if [[ -z "$DATABASE_URL" ]]; then
+            echo "::error::Cadastre DATABASE_URL nos secrets do repositório."
+            exit 1
+          fi
+          if ! psql -X -w --dbname="$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'SELECT 1' 2>"$RUNNER_TEMP/psql.err"; then
+            case "$(cat "$RUNNER_TEMP/psql.err")" in
+              *"Network is unreachable"*) message="Rede inacessível. Use a URI do Session pooler do FluxoFinanceiro." ;;
+              *"password authentication failed"*) message="Senha recusada pelo banco." ;;
+              *) message="Falha ao conectar. Confira a URI PostgreSQL do FluxoFinanceiro." ;;
+            esac
+            echo "::error::$message"
+            exit 1
+          fi
