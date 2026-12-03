@@ -1,3 +1,6 @@
+from auth_ui import check_password
+from ui_styles import *
+from database import _eh_erro_de_conexao, _fechar_pool_atual, db_connection, execute_query, fetch_dataframe, get_pool, init_db, transaction, ui_transaction
 import streamlit as st
 import finance
 from operations import request_key, insert_shifts
@@ -5,7 +8,7 @@ from finance import int_seguro, float_seguro, format_brl, _descricao_exibicao, _
 import logging
 import time
 import hmac
-APP_BUILD = "fluxo-integridade-v25"
+APP_BUILD = "fluxo-integridade-v26"
 import pandas as pd
 import psycopg2
 from psycopg2.extras import execute_values
@@ -33,209 +36,21 @@ from contextlib import contextmanager
 # 1. INFRAESTRUTURA, POOL DE CONEXÕES E TRANSAÇÕES
 # =================================================================
 
-@st.cache_resource
-def get_pool():
-    '''Pool compartilhado com validação na retirada de cada conexão.'''
-    db_url = os.environ.get("DATABASE_URL")
-    if not db_url:
-        st.error("DATABASE_URL não configurada na variável de ambiente.")
-        st.stop()
-
-    if "sslmode=require" not in db_url:
-        sep = "&" if "?" in db_url else "?"
-        db_url += f"{sep}sslmode=require"
-
-    try:
-        return ThreadedConnectionPool(
-            minconn=1,
-            maxconn=int(os.environ.get("DB_POOL_MAX", "8")),
-            dsn=db_url,
-            options="-c client_encoding=utf8",
-            connect_timeout=10,
-            keepalives=1,
-            keepalives_idle=30,
-            keepalives_interval=10,
-            keepalives_count=3,
-        )
-    except Exception as e:
-        st.error(f"Falha Crítica de Conexão com o PostgreSQL: {e}")
-        st.stop()
 
 
-def _fechar_pool_atual():
-    '''Descarta todo o pool após reinício/queda do servidor PostgreSQL.'''
-    try:
-        pool = get_pool()
-        pool.closeall()
-    except Exception:
-        pass
-    try:
-        get_pool.clear()
-    except Exception:
-        pass
 
 
-def _eh_erro_de_conexao(exc):
-    '''Reconhece erro de conexão mesmo quando pandas o encapsula em DatabaseError.'''
-    atual = exc
-    vistos = set()
-    marcadores = (
-        "server closed the connection unexpectedly",
-        "connection already closed",
-        "connection not open",
-        "ssl connection has been closed unexpectedly",
-        "terminating connection",
-        "could not connect to server",
-        "connection refused",
-        "connection timed out",
-        "closed the connection",
-    )
-    while atual is not None and id(atual) not in vistos:
-        vistos.add(id(atual))
-        if isinstance(atual, (psycopg2.OperationalError, psycopg2.InterfaceError)):
-            return True
-        msg = str(atual).lower()
-        if any(m in msg for m in marcadores):
-            return True
-        atual = getattr(atual, "__cause__", None) or getattr(atual, "__context__", None)
-    return False
 
 
-@contextmanager
-def db_connection(autocommit=True):
-    '''Retira uma conexão do pool, valida com SELECT 1 e descarta sockets mortos.'''
-    pool = get_pool()
-    conn = None
-    ultimo_erro = None
-
-    # Uma conexão pode continuar presente no pool mesmo depois de o provedor do
-    # PostgreSQL encerrar o socket por ociosidade/restart. Validamos antes do uso.
-    for _ in range(2):
-        candidata = pool.getconn()
-        try:
-            if candidata.closed:
-                raise psycopg2.InterfaceError("Conexão do pool já estava fechada.")
-            try:
-                candidata.rollback()
-            except Exception:
-                pass
-            candidata.autocommit = True
-            with candidata.cursor() as cur:
-                cur.execute("SELECT 1")
-                cur.fetchone()
-            with candidata.cursor() as cur:
-                schema = validate_schema(st.session_state.get('tenant_schema', 'public'))
-                cur.execute(sql.SQL('SET search_path TO {}').format(sql.Identifier(schema)))
-                cur.execute("SELECT set_config('app.actor', %s, false)", (st.session_state.get('actor', 'owner'),))
-                cur.execute("SET TIME ZONE 'America/Sao_Paulo'")
-            candidata.autocommit = autocommit
-            conn = candidata
-            break
-        except (psycopg2.OperationalError, psycopg2.InterfaceError) as e:
-            ultimo_erro = e
-            try:
-                pool.putconn(candidata, close=True)
-            except Exception:
-                try:
-                    candidata.close()
-                except Exception:
-                    pass
-
-    if conn is None:
-        raise ultimo_erro or psycopg2.OperationalError("Não foi possível obter uma conexão válida.")
-
-    try:
-        yield conn
-    finally:
-        conexao_quebrada = bool(conn.closed)
-        try:
-            if not conn.closed and not autocommit:
-                conn.rollback()
-        except Exception:
-            conexao_quebrada = True
-        try:
-            if conexao_quebrada or conn.closed:
-                pool.putconn(conn, close=True)
-            else:
-                conn.autocommit = True
-                pool.putconn(conn)
-        except Exception:
-            try:
-                conn.close()
-            except Exception:
-                pass
-
-@contextmanager
-def transaction():
-    '''Unidade atômica de trabalho: tudo confirma ou tudo volta.'''
-    with db_connection(autocommit=False) as conn:
-        try:
-            with conn.cursor() as cur:
-                yield cur
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
 
 
-def execute_query(query, params=None, fetch=False, silent=False):
-    '''Executa SQL curto em conexão própria. Erros são propagados por padrão.'''
-    try:
-        with db_connection(autocommit=True) as conn:
-            with conn.cursor() as cur:
-                cur.execute(query, params)
-                return cur.fetchall() if fetch else None
-    except Exception as e:
-        logging.getLogger('fluxo').error('db_write_failed', extra={'error_type': type(e).__name__})
-        if not silent:
-            st.error('Não foi possível concluir a operação. Atualize os dados antes de tentar novamente.')
-        raise
 
 
-def execute_values_query(query, params_list):
-    if not params_list:
-        return
-    try:
-        with transaction() as cur:
-            execute_values(cur, query, params_list)
-    except Exception as e:
-        st.error(f"Erro de Inserção Múltipla: {e}")
-        raise
 
 
-def fetch_dataframe(query, params=None, silent=False, raise_on_error=True):
-    '''
-    Leituras de lançamentos usam automaticamente a VIEW financeira derivada.
-    Se uma conexão ociosa tiver sido encerrada pelo servidor, recria o pool e
-    repete a leitura uma única vez. O pandas pode encapsular OperationalError,
-    por isso a detecção não depende apenas do tipo da exceção externa.
-    '''
-    query_exec = query
-    if "/* RAW */" not in query_exec:
-        query_exec = re.sub(
-            r"\bFROM\s+lancamentos\b",
-            "FROM vw_lancamentos_financeiros",
-            query_exec,
-            flags=re.IGNORECASE,
-        )
 
-    ultimo_erro = None
-    for tentativa in range(2):
-        try:
-            with db_connection(autocommit=True) as conn:
-                return pd.read_sql_query(query_exec, conn, params=params)
-        except Exception as e:
-            ultimo_erro = e
-            if tentativa == 0 and _eh_erro_de_conexao(e):
-                _fechar_pool_atual()
-                continue
-            break
 
-    if raise_on_error and ultimo_erro is not None:
-        raise ultimo_erro
-    if not silent and ultimo_erro is not None:
-        st.error(f"Erro de Leitura de Dados: {ultimo_erro}")
-    raise ultimo_erro or RuntimeError('Falha de leitura')
+
 
 
 def limites_mes(mes, ano):
@@ -257,14 +72,6 @@ def _migrar_envelopes_legados():
         migrate_envelopes(cur)
 
 
-def init_db():
-    try:
-        rows = execute_query('SELECT MAX(version) FROM schema_migrations', fetch=True, silent=True)
-        if not rows or rows[0][0] != 3:
-            raise RuntimeError('Migrações pendentes')
-    except Exception:
-        st.error('Atualização do banco pendente. Execute python migrate.py antes de iniciar o app.')
-        st.stop()
 
 
 # =================================================================
@@ -272,131 +79,32 @@ def init_db():
 # =================================================================
 
 def processar_recorrencias_lazy(mes, ano):
-    '''
-    A session_state evita trabalho repetido na UI; a tabela recorrencias_geradas
-    fornece a idempotência real e segura contra duas sessões concorrentes.
-    '''
-    guarda = f"rec_processado_{mes}_{ano}"
-    if st.session_state.get(guarda):
-        return
+    from recurrences import generate_month
+    # The database markers provide idempotency across sessions, not UI cache.
+    with transaction() as cur:
+        generate_month(cur, mes, ano)
 
-    df_contratos = fetch_dataframe("SELECT * FROM categorias_personalizadas WHERE is_recorrente = 1")
-    if df_contratos.empty:
-        st.session_state[guarda] = True
-        return
 
-    ultimo_dia_mes = calendar.monthrange(ano, mes)[1]
-    competencia = datetime.date(ano, mes, 1)
-
-    try:
-        with transaction() as cur:
-            for _, contrato in df_contratos.iterrows():
-                # Re-read under lock: an edited or deleted source cannot generate stale dates.
-                cur.execute('SELECT row_to_json(c) FROM categorias_personalizadas c WHERE id=%s AND is_recorrente=1 FOR UPDATE',(int(contrato['id']),))
-                current=cur.fetchone()
-                if not current: continue
-                contrato=current[0]
-                dt_inicio = pd.to_datetime(contrato['data_inicio']).date() if pd.notna(contrato['data_inicio']) else competencia
-                dia_alvo = min(int(contrato['dia_pagamento'] or 1), ultimo_dia_mes)
-                dt_limite_alvo = datetime.date(ano, mes, dia_alvo)
-                if contrato['tipo']=='Entrada':
-                    from operations import income_due_date
-                    dt_limite_alvo=income_due_date(competencia,int(contrato['atraso_meses'] or 0),int(contrato['dia_pagamento'] or 1))
-                if dt_limite_alvo < dt_inicio:
-                    continue
-
-                cur.execute(
-                    "INSERT INTO recorrencias_geradas (categoria_id, competencia) VALUES (%s,%s) "
-                    "ON CONFLICT DO NOTHING RETURNING categoria_id",
-                    (int(contrato['id']), competencia),
-                )
-                if cur.fetchone() is None:
-                    continue
-
-                compra_id_contrato = f"rec_{int(contrato['id'])}"
-                val_p = float(contrato['valor_padrao'] or 0.0)
-                desc_c = f"{contrato['categoria']} - {contrato['subgrupo'] or ''} (Recorrente)"
-                cur.execute('''
-                    INSERT INTO lancamentos
-                    (tipo, categoria, subgrupo, descricao, valor, data_vencimento,
-                     parcela_atual, total_parcelas, pago, compra_id, forma_pagamento,
-                     prioridade, valor_pago, data_competencia)
-                    VALUES (%s,%s,%s,%s,%s,%s,1,1,0,%s,'Outros','Média 🟡',0,%s)
-                ''', (
-                    contrato['tipo'], contrato['categoria'], contrato['subgrupo'], desc_c,
-                    val_p, dt_limite_alvo, compra_id_contrato, competencia,
-                ))
-    except Exception as e:
-        st.error(f"Erro ao gerar recorrências: {e}")
-        return
-
-    st.session_state[guarda] = True
+def processar_recorrencias_periodos(periodos):
+    from recurrences import generate_months
+    with transaction() as cur:
+        generate_months(cur, periodos)
 
 
 # =================================================================
 # 4. SISTEMA DE SEGURANÇA E AUXILIARES
 # =================================================================
 
-@st.cache_resource
-def _login_attempts():
-    from threading import Lock
-    return {}, Lock()
 
 
-def check_password():
-    try:
-        accounts = load_accounts(os.environ.get('APP_USERS_JSON'))
-    except ValueError:
-        st.error('Configuração de acesso inválida. Contate o administrador.')
-        return False
-    # Existing private deployments continue to work; named accounts use isolated schemas.
-    now = time.time()
-    if st.session_state.get('password_correct'):
-        account_now = accounts.get(st.session_state.get('actor'), {})
-        expired = bool(accounts) and account_now.get('schema') != st.session_state.get('tenant_schema')
-        expired |= now - st.session_state.get('last_activity', 0) > 1800
-        expired |= now - st.session_state.get('login_time', 0) > 43200
-        if not expired:
-            st.session_state['last_activity'] = now
-            return True
-        st.session_state.clear()
-        st.warning('Sua sessão expirou. Entre novamente.')
-    if not accounts and not os.environ.get('APP_PASSWORD'):
-        st.error('Configure o acesso antes de iniciar o app.')
-        return False
-    st.markdown('### 🔒 Acesso restrito')
-    username = st.text_input('Usuário') if accounts else 'owner'
-    password = st.text_input('Senha', type='password', key='login_password')
-    if st.button('Entrar', type='primary'):
-        attempts, lock = _login_attempts()
-        with lock:
-            recent = [t for t in attempts.get(username, []) if now-t < 300]
-            if len(recent) >= 5:
-                st.error('Muitas tentativas. Aguarde cinco minutos.')
-                return False
-            recent.append(now)
-            attempts[username] = recent
-        account = accounts.get(username, {})
-        valid = verify_password(password, account.get('password_hash')) if accounts else hmac.compare_digest(password, os.environ.get('APP_PASSWORD',''))
-        if valid:
-            with lock: attempts.pop(username, None)
-            st.session_state.clear()
-            st.session_state.update(password_correct=True, actor=username, tenant_schema=account.get('schema','public'), last_activity=now, login_time=now)
-            st.rerun()
-        st.error('Usuário ou senha incorretos.')
-    return False
 
 
 def parse_valor(valor_str):
-    if isinstance(valor_str, (float, int)): return float(valor_str)
-    clean_val = str(valor_str).replace('.', '').replace(',', '.')
-    try: return float(clean_val)
-    except ValueError: return 0.0
-
-
-
-
-
+    try:
+        return float(finance.parse_currency(valor_str))
+    except (ValueError, ArithmeticError) as exc:
+        st.error(str(exc))
+        st.stop()
 
 
 def resolver_valor_real(novo_pago, valor_planejado, valor_real_informado):
@@ -411,13 +119,6 @@ def resolver_valor_real(novo_pago, valor_planejado, valor_real_informado):
     real = float_seguro(valor_real_informado, 0.0)
     return planejado if valor_real_informado is None or pd.isna(valor_real_informado) else real
 
-def ordenar_categorias_com_prioridade(categorias, prioridade="despesas essenciais"):
-    """Ordena uma lista de categorias colocando a categoria prioritária primeiro
-    (comparação sem diferenciar maiúsculas/minúsculas), e o resto em ordem alfabética."""
-    cats = list(categorias)
-    match = next((c for c in cats if str(c).strip().lower() == prioridade), None)
-    resto = sorted([c for c in cats if c != match], key=lambda x: str(x).lower())
-    return ([match] if match else []) + resto
 
 def flash(tipo, mensagem):
     """Guarda uma mensagem pra ser exibida DEPOIS do próximo rerun. st.rerun()
@@ -434,39 +135,8 @@ def exibir_flash():
 # FEATURE 6 -- MESES DE SOBREVIVÊNCIA
 # -----------------------------------------------------------------
 
-def obter_reserva_emergencia():
-    df = fetch_dataframe("SELECT valor, atualizado_em FROM reserva_emergencia WHERE id = 1")
-    if df.empty: return 0.0, None
-    valor = float(df.iloc[0]['valor']) if pd.notna(df.iloc[0]['valor']) else 0.0
-    return valor, df.iloc[0]['atualizado_em']
 
-def atualizar_reserva_emergencia(novo_valor):
-    execute_query("UPDATE reserva_emergencia SET valor = %s, atualizado_em = CURRENT_DATE WHERE id = 1", (novo_valor,))
 
-def calcular_media_despesa_mensal(hoje_ref, n_meses=3):
-    """
-    Média das despesas PAGAS dos últimos N meses FECHADOS (não conta o mês
-    corrente, que ainda está em andamento e sub-representaria o gasto real).
-    'Ajuste' fica de fora -- é lançamento de apoio interno, não gasto real.
-    Retorna (média, quantidade de meses com dados encontrados).
-    """
-    primeiro_mes, primeiro_ano = hoje_ref.month - n_meses, hoje_ref.year
-    while primeiro_mes <= 0:
-        primeiro_mes += 12
-        primeiro_ano -= 1
-    data_inicio_janela = datetime.date(primeiro_ano, primeiro_mes, 1)
-    data_fim_janela = datetime.date(hoje_ref.year, hoje_ref.month, 1) - datetime.timedelta(days=1)
-    if data_fim_janela < data_inicio_janela:
-        return 0.0, 0
-
-    df = fetch_dataframe(
-        "SELECT EXTRACT(MONTH FROM COALESCE(data_pagamento,data_vencimento)) as mes, EXTRACT(YEAR FROM COALESCE(data_pagamento,data_vencimento)) as ano, SUM(valor_pago) as total "
-        "FROM lancamentos WHERE tipo = 'Despesa' AND pago = 1 AND categoria != 'Ajuste' "
-        "AND COALESCE(data_pagamento,data_vencimento) BETWEEN %s AND %s GROUP BY ano, mes",
-        (data_inicio_janela, data_fim_janela)
-    )
-    if df.empty: return 0.0, 0
-    return float(df['total'].astype(float).mean()), len(df)
 
 # -----------------------------------------------------------------
 # FEATURE 5 -- TRADUTOR DE DÍVIDA EM PLANTÃO
@@ -542,273 +212,9 @@ def preferencia_set(chave, valor):
 # =================================================================
 # 5B. IDENTIDADE VISUAL
 # =================================================================
-def aplicar_estilo_visual():
-    st.markdown("""
-    <style>
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
-
-    /* =============================================================
-       PALETA -- extraída do layout feito no Claude Design.
-       Fundo azul-petróleo bem escuro, acento ciano (não mais teal),
-       alerta laranja, sucesso verde -- tudo em OKLCH, igual ao mockup.
-       ============================================================= */
-    :root, .stApp {
-        --bg-page: oklch(15% 0.008 250);
-        --bg-sidebar: oklch(13% 0.008 250);
-        --bg-card: oklch(19% 0.01 250);
-        --border: oklch(30% 0.01 250 / 0.55);
-        --border-strong: oklch(30% 0.01 250 / 0.7);
-        --text-primary: oklch(93% 0.004 250);
-        --text-heading: oklch(96% 0.003 250);
-        --text-muted: oklch(60% 0.01 250);
-        --text-faint: oklch(45% 0.01 250);
-        --accent: oklch(72% 0.1 210);
-        --accent-strong: oklch(80% 0.09 210);
-        --accent-tint: oklch(72% 0.1 210 / 0.14);
-        --danger: oklch(68% 0.13 25);
-        --danger-text: oklch(74% 0.11 25);
-        --danger-tint: oklch(68% 0.13 25 / 0.08);
-        --danger-border: oklch(68% 0.13 25 / 0.3);
-        --success: oklch(72% 0.11 155);
-        --success-tint: oklch(72% 0.11 155 / 0.14);
-        --success-border: oklch(72% 0.11 155 / 0.4);
-
-        --background-color: var(--bg-page) !important;
-        --secondary-background-color: var(--bg-card) !important;
-        --text-color: var(--text-primary) !important;
-        --primary-color: var(--accent) !important;
-    }
-    html, body, .stApp,
-    [data-testid="stAppViewContainer"],
-    [data-testid="stMain"],
-    [data-testid="stHeader"],
-    .main {
-        background-color: var(--bg-page) !important;
-    }
-    [data-testid="stHeader"] {
-        background-color: rgba(0,0,0,0) !important;
-    }
-    .stApp {
-        color: var(--text-primary);
-    }
-
-    html, body, [class*="css"] {
-        font-family: 'Inter', system-ui, sans-serif;
-    }
-    h1, h2, h3, h4, h5, h6 {
-        font-family: 'Inter', system-ui, sans-serif !important;
-        font-weight: 600 !important;
-        color: var(--text-heading) !important;
-        letter-spacing: -0.015em;
-    }
-    /* Números tabulares (mesma largura por dígito) em vez de fonte mono --
-       é a mesma técnica usada no mockup (.num{font-variant-numeric:tabular-nums}) */
-    div[data-testid="stMetricValue"], .num-tabular {
-        font-variant-numeric: tabular-nums;
-    }
-
-    div[data-testid="stMetric"], div[data-testid="metric-container"] {
-        background: var(--bg-card) !important;
-        border: 1px solid var(--border);
-        border-radius: 14px;
-        padding: 1.1rem 1.2rem;
-        box-shadow: none;
-    }
-    div[data-testid="stMetricValue"] {
-        font-family: 'Inter', system-ui, sans-serif !important;
-        font-weight: 600 !important;
-        color: var(--text-primary) !important;
-        letter-spacing: -0.01em;
-    }
-    div[data-testid="stMetricLabel"] {
-        font-weight: 500 !important;
-        color: var(--text-muted) !important;
-        font-size: 0.8rem !important;
-        text-transform: none;
-        letter-spacing: 0;
-    }
-    div[data-testid="stMetricLabel"] p {
-        color: var(--text-muted) !important;
-    }
-
-    .stApp label, .stApp .stMarkdown, .stApp .stMarkdown p,
-    .stApp [data-testid="stWidgetLabel"] p,
-    .stApp [data-testid="stWidgetLabel"] {
-        color: var(--text-primary) !important;
-    }
-    .stApp [data-testid="stCaptionContainer"] {
-        color: var(--text-muted) !important;
-    }
-
-    section[data-testid="stSidebar"] {
-        background: var(--bg-sidebar) !important;
-        border-right: 1px solid var(--border);
-    }
-    section[data-testid="stSidebar"] * {
-        color: var(--text-primary) !important;
-    }
-
-    /* Botões secundários (a maioria) -- estilo discreto com borda fina,
-       igual ao mockup (nada de preenchimento sólido chamativo). */
-    .stButton button,
-    .stButton button[kind="secondary"],
-    .stButton button:not([kind="primary"]) {
-        background-color: var(--bg-card) !important;
-        border: 1px solid var(--border-strong) !important;
-        color: var(--text-primary) !important;
-        border-radius: 9px !important;
-        font-weight: 500 !important;
-    }
-    .stButton button *,
-    .stButton button[kind="secondary"] *,
-    .stButton button:not([kind="primary"]) * {
-        color: var(--text-primary) !important;
-    }
-    .stButton button:hover,
-    .stButton button:not([kind="primary"]):hover {
-        background-color: oklch(22% 0.012 250) !important;
-        border-color: var(--accent) !important;
-        color: var(--text-primary) !important;
-    }
-
-    /* Botões primários (ação principal / item de menu ativo) -- usa o
-       acento do mockup só que em preenchimento sólido, pra manter clareza
-       de qual é a ação/página principal (o mockup usa esse acento como
-       destaque translúcido; adaptei pra preenchimento sólido porque
-       Streamlit precisa de contraste forte pra sinalizar 'isso é o principal'). */
-    .stButton button[kind="primary"] {
-        background-color: var(--accent) !important;
-        border: 1px solid var(--accent) !important;
-        color: oklch(15% 0.008 250) !important;
-        border-radius: 9px !important;
-        font-weight: 500 !important;
-    }
-    .stButton button[kind="primary"] * {
-        color: oklch(15% 0.008 250) !important;
-    }
-    .stButton button[kind="primary"]:hover {
-        background-color: var(--accent-strong) !important;
-        border-color: var(--accent-strong) !important;
-        color: oklch(15% 0.008 250) !important;
-    }
-    .stButton button[kind="primary"]:hover * {
-        color: oklch(15% 0.008 250) !important;
-    }
-
-    section[data-testid="stSidebar"] .stButton button {
-        width: 100%;
-        text-align: left;
-        justify-content: flex-start;
-        border-radius: 8px !important;
-        font-weight: 500;
-        padding: 0.5rem 0.8rem;
-    }
-    /* Item de navegação ativo na sidebar: tinta translúcida do acento,
-       igual ao navItem() do mockup -- não preenchimento sólido, porque
-       aqui o botão é só rótulo de página, não uma ação a confirmar. */
-    section[data-testid="stSidebar"] .stButton button[kind="primary"] {
-        background-color: var(--accent-tint) !important;
-        border: 1px solid transparent !important;
-        color: var(--text-heading) !important;
-    }
-    section[data-testid="stSidebar"] .stButton button[kind="primary"] * {
-        color: var(--text-heading) !important;
-    }
-
-    .nav-eyebrow {
-        font-size: 0.68rem;
-        font-weight: 600;
-        letter-spacing: 0.06em;
-        text-transform: uppercase;
-        color: var(--text-faint) !important;
-        margin: 1.1rem 0 0.4rem 0.3rem;
-    }
-
-    .stTabs [data-baseweb="tab-list"] {
-        gap: 4px;
-    }
-    .stTabs [data-baseweb="tab"] {
-        font-weight: 500;
-        color: var(--text-muted) !important;
-    }
-    .stTabs [data-baseweb="tab"] p {
-        color: var(--text-muted) !important;
-    }
-    .stTabs [aria-selected="true"] {
-        color: var(--accent-strong) !important;
-    }
-    .stTabs [aria-selected="true"] p {
-        color: var(--accent-strong) !important;
-    }
-
-    div[data-testid="stDataFrame"], div[data-testid="stDataEditor"] {
-        border-radius: 12px;
-        overflow: hidden;
-        border: 1px solid var(--border);
-    }
-
-    div[data-testid="stExpander"], div[data-testid="stForm"] {
-        border: 1px solid var(--border) !important;
-        border-radius: 14px !important;
-        background: var(--bg-card) !important;
-    }
-
-    /* -----------------------------------------------------------
-       RESPONSIVO PARA MOBILE.
-       st.columns() do Streamlit não empilha sozinho em tela estreita --
-       fica tudo espremido lado a lado. Essa regra força empilhamento
-       vertical abaixo de 640px (celular; não afeta tablet/desktop),
-       e ajusta espaçamento/tamanho de fonte pra caber melhor.
-       Não alcança a GRADE INTERNA do st.data_editor/st.dataframe --
-       isso é limite real do componente, não tem CSS que resolva.
-       ----------------------------------------------------------- */
-    @media (max-width: 640px) {
-        [data-testid="stHorizontalBlock"] {
-            flex-direction: column !important;
-        }
-        [data-testid="stHorizontalBlock"] > div {
-            width: 100% !important;
-            min-width: 100% !important;
-            flex: 1 1 100% !important;
-        }
-        .block-container {
-            padding-left: 0.9rem !important;
-            padding-right: 0.9rem !important;
-            padding-top: 1.2rem !important;
-        }
-        div[data-testid="stMetricValue"] { font-size: 1.25rem !important; }
-        h1 { font-size: 1.3rem !important; }
-        h2 { font-size: 1.15rem !important; }
-        h3 { font-size: 1.05rem !important; }
-        .stButton button {
-            min-height: 2.6rem;
-            font-size: 0.92rem !important;
-        }
-        section[data-testid="stSidebar"] .stButton button {
-            min-height: 2.4rem;
-        }
-        div[data-testid="stDataFrame"], div[data-testid="stDataEditor"] {
-            font-size: 0.85rem !important;
-        }
-    }
-    </style>
-    """, unsafe_allow_html=True)
 
 aplicar_estilo_visual()
 
-def aplicar_tema_grafico(fig):
-    # Plotly não entende oklch() nativamente -- estes hex são a conversão
-    # matemática exata (OKLab -> sRGB) das mesmas cores usadas no CSS,
-    # não uma aproximação visual.
-    fig.update_layout(
-        paper_bgcolor="#101418",
-        plot_bgcolor="#101418",
-        font=dict(family="Inter, sans-serif", color="#E6E8EA"),
-        legend=dict(font=dict(color="#E6E8EA")),
-        xaxis=dict(gridcolor="#2A2E33", linecolor="#2A2E33", color="#7C8186"),
-        yaxis=dict(gridcolor="#2A2E33", linecolor="#2A2E33", color="#7C8186"),
-    )
-    return fig
 
 # =================================================================
 # 6. ESTRUTURAS DINÂMICAS E CONSTANTES
@@ -848,536 +254,18 @@ prioridades_map = {"Alta 🔴": 0, "Média 🟡": 1, "Baixa 🟢": 2}
 # =================================================================
 
 # CSS complementar de UX: cards, hierarquia de seção e linha operacional.
-st.markdown("""
-<style>
-.ux-page-title { margin-bottom:.1rem; }
-.ux-subtitle { color:var(--text-muted); font-size:.9rem; margin-bottom:.8rem; }
-.ux-section-title { font-size:.76rem; font-weight:650; letter-spacing:.055em; text-transform:uppercase; color:var(--text-faint); margin:1.2rem 0 .5rem 0; }
-.ux-card { background:var(--bg-card); border:1px solid var(--border); border-radius:14px; padding:1rem 1.1rem; margin:.35rem 0; }
-.ux-card-strong { background:var(--bg-card); border:1px solid var(--accent); border-radius:14px; padding:1rem 1.1rem; margin:.35rem 0; }
-.ux-muted { color:var(--text-muted); font-size:.82rem; }
-.ux-value { font-variant-numeric:tabular-nums; font-size:1.35rem; font-weight:650; letter-spacing:-.015em; }
-.ux-row { background:var(--bg-card); border:1px solid var(--border); border-radius:11px; padding:.55rem .7rem; margin:.25rem 0; }
-.ux-badge { display:inline-block; border:1px solid var(--border-strong); border-radius:999px; padding:.12rem .48rem; font-size:.72rem; color:var(--text-muted); }
-.ux-badge-accent { display:inline-block; background:var(--accent-tint); border-radius:999px; padding:.12rem .48rem; font-size:.72rem; color:var(--accent-strong); }
-.ux-danger { color:var(--danger-text); }
-.ux-success { color:var(--success); }
-
-/* Tabelas de leitura do Demonstrativo: HTML próprio para evitar que o grid
-   interno do st.dataframe force células brancas no tema escuro. */
-.ux-table-wrap { width:100%; overflow-x:auto; border:1px solid #2a3036; border-radius:10px; background:#101418; margin:.35rem 0 .75rem 0; }
-.ux-dark-table { width:100%; border-collapse:separate; border-spacing:0; min-width:720px; background:#101418; color:#e6e8ea; font-size:.82rem; }
-.ux-dark-table th { background:#23282f; color:#c2c8ce; font-weight:600; text-align:left; padding:.58rem .65rem; border-bottom:1px solid #343a40; border-right:1px solid #343a40; white-space:nowrap; }
-.ux-dark-table th:last-child, .ux-dark-table td:last-child { border-right:0; }
-.ux-dark-table td { background:#101418; color:#e6e8ea; padding:.55rem .65rem; border-bottom:1px solid #272d33; border-right:1px solid #272d33; vertical-align:middle; white-space:nowrap; }
-.ux-dark-table tbody tr:last-child td { border-bottom:0; }
-.ux-dark-table tbody tr:hover td { background:#182027; }
-.ux-dark-table tr.ux-row-paid td { background:#111c18; }
-.ux-dark-table tr.ux-row-pending td { background:#1b1811; }
-.ux-dark-table tr.ux-row-budget td { background:#121a20; }
-.ux-dark-table tr.ux-row-danger td { background:#211315; }
-.ux-dark-table tr.ux-row-warning td { background:#211d13; }
-.ux-dark-table td.ux-num, .ux-dark-table th.ux-num { text-align:right; font-variant-numeric:tabular-nums; }
-.ux-dark-table .ux-real-strong { font-weight:650; color:#f1f3f5; }
-.ux-dark-table .ux-plan-muted { color:#a6adb5; }
-[data-testid="stSidebar"] .stExpander { background:transparent !important; border:0 !important; }
-.ux-kpi { background:var(--bg-card); border:1px solid var(--border); border-radius:14px; padding:1rem 1.05rem; min-height:108px; }
-.ux-kpi-label { color:var(--text-muted); font-size:.78rem; font-weight:550; }
-.ux-kpi-value { margin-top:.3rem; font-size:1.42rem; font-weight:680; font-variant-numeric:tabular-nums; letter-spacing:-.02em; }
-.ux-kpi-note { margin-top:.2rem; color:var(--text-muted); font-size:.75rem; }
-.ux-positive { color:var(--success) !important; }
-.ux-negative { color:var(--danger-text) !important; }
-.ux-accent { color:var(--accent-strong) !important; }
-.ux-flow-desc { font-weight:620; line-height:1.2; }
-.ux-flow-date { font-variant-numeric:tabular-nums; font-weight:620; margin-right:.35rem; }
-.ux-flow-category { color:var(--text-muted); font-size:.76rem; margin-top:.18rem; }
-.ux-flow-paid { opacity:.63; }
-.ux-flow-overdue { color:var(--danger-text); }
-.ux-flow-pending { color:var(--text-primary); }
-.ux-flow-value-main { font-variant-numeric:tabular-nums; font-weight:680; font-size:1rem; white-space:nowrap; }
-.ux-flow-value-sub { color:var(--text-muted); font-size:.72rem; white-space:nowrap; }
-.ux-group-icon { color:var(--text-muted); font-size:.8rem; margin-right:.3rem; }
-.ux-empty { text-align:center; border:1px dashed var(--border-strong); border-radius:14px; padding:1.35rem 1rem; color:var(--text-muted); background:var(--bg-card); }
-.ux-empty b { color:var(--text-primary); }
-.ux-empty-icon { font-size:1.35rem; color:var(--success); margin-bottom:.25rem; }
-.ux-payment-box { border-left:3px solid var(--accent); padding-left:.85rem; margin:.35rem 0 .65rem; }
-.ux-cover-summary { background:var(--bg-card); border:1px solid var(--border); border-radius:14px; padding:1rem 1.05rem; min-height:106px; }
-.ux-cover-label { color:var(--text-muted); font-size:.76rem; font-weight:600; }
-.ux-cover-value { margin-top:.28rem; font-size:1.32rem; font-weight:700; font-variant-numeric:tabular-nums; letter-spacing:-.02em; }
-.ux-cover-note { margin-top:.18rem; color:var(--text-muted); font-size:.74rem; }
-.ux-cover-alert { border:1px solid var(--danger-border); background:var(--danger-tint); border-radius:11px; padding:.65rem .8rem; margin:.65rem 0 1rem; color:var(--text-primary); }
-.ux-cover-ok { border:1px solid var(--success-border); background:var(--success-tint); border-radius:11px; padding:.65rem .8rem; margin:.65rem 0 1rem; color:var(--text-primary); }
-.ux-income-head { display:flex; justify-content:space-between; gap:1rem; align-items:flex-start; margin-bottom:.2rem; }
-.ux-income-name { font-weight:680; font-size:1rem; line-height:1.25; }
-.ux-income-meta { color:var(--text-muted); font-size:.76rem; margin-top:.14rem; }
-.ux-income-amount { font-size:1.08rem; font-weight:700; font-variant-numeric:tabular-nums; white-space:nowrap; }
-.ux-income-stats { display:flex; flex-wrap:wrap; gap:.45rem .9rem; margin:.6rem 0 .45rem; color:var(--text-muted); font-size:.76rem; }
-.ux-income-stats b { color:var(--text-primary); font-weight:620; }
-.ux-cover-bar { height:7px; border-radius:999px; overflow:hidden; background:#20262c; margin:.45rem 0 .65rem; }
-.ux-cover-fill-ok { height:100%; background:var(--success); }
-.ux-cover-fill-warn { height:100%; background:#d2a13a; }
-.ux-cover-fill-danger { height:100%; background:var(--danger); }
-.ux-match-line { display:grid; grid-template-columns:58px minmax(0,1fr) auto; gap:.55rem; align-items:center; padding:.48rem 0; border-top:1px solid var(--border); }
-.ux-match-date { color:var(--text-muted); font-size:.76rem; font-variant-numeric:tabular-nums; }
-.ux-match-desc { font-size:.84rem; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.ux-match-value { font-size:.82rem; font-weight:620; font-variant-numeric:tabular-nums; white-space:nowrap; }
-.ux-match-warning { color:var(--danger-text); font-size:.72rem; margin-top:.15rem; }
-.ux-source-badge { display:inline-block; border-radius:999px; padding:.1rem .45rem; font-size:.68rem; font-weight:650; margin-left:.35rem; vertical-align:1px; }
-.ux-source-received { background:var(--success-tint); color:var(--success); }
-.ux-source-planned { background:var(--accent-tint); color:var(--accent-strong); }
-.ux-source-risk { background:var(--danger-tint); color:var(--danger-text); }
-.ux-source-attn { background:rgba(210,161,58,.13); color:#d9ae55; }
-.ux-source-ok { background:var(--success-tint); color:var(--success); }
-.ux-secondary-note { color:var(--text-muted); font-size:.78rem; margin:.4rem 0 .8rem; }
-
-
-/* Fluxo 2.0 — agenda financeira com casamento renda → conta */
-.flow2-head { margin:.15rem 0 .7rem; }
-.flow2-title { font-size:1.7rem; font-weight:760; letter-spacing:-.035em; color:var(--text-heading); }
-.flow2-sub { margin-top:.2rem; color:var(--text-muted); font-size:.84rem; }
-.flow2-bridge { border:1px solid var(--success-border); background:linear-gradient(100deg, rgba(25,165,116,.10), var(--bg-card) 58%); border-radius:15px; padding:.9rem 1rem; margin:.55rem 0 1rem; }
-.flow2-bridge.warn { border-color:rgba(210,161,58,.38); background:linear-gradient(100deg, rgba(210,161,58,.10), var(--bg-card) 58%); }
-.flow2-bridge.danger { border-color:var(--danger-border); background:linear-gradient(100deg, var(--danger-tint), var(--bg-card) 58%); }
-.flow2-bridge-grid { display:grid; grid-template-columns:1.25fr .85fr auto; gap:1rem; align-items:center; }
-.flow2-bridge-label { color:var(--text-muted); font-size:.72rem; font-weight:650; }
-.flow2-bridge-name { margin-top:.17rem; font-size:1rem; font-weight:700; color:var(--text-heading); }
-.flow2-bridge-meta { margin-top:.12rem; color:var(--text-muted); font-size:.76rem; }
-.flow2-bridge-value { margin-top:.12rem; font-size:1.25rem; font-weight:720; font-variant-numeric:tabular-nums; }
-.flow2-pill { display:inline-block; border-radius:999px; padding:.28rem .64rem; font-size:.74rem; font-weight:700; white-space:nowrap; }
-.flow2-pill.ok { background:var(--success-tint); color:var(--success); }
-.flow2-pill.warn { background:rgba(210,161,58,.13); color:#d9ae55; }
-.flow2-pill.danger { background:var(--danger-tint); color:var(--danger-text); }
-.flow2-day { margin:1rem 0 .38rem; display:flex; align-items:center; gap:.45rem; color:var(--text-muted); font-size:.78rem; font-weight:700; letter-spacing:.015em; }
-.flow2-day.today { color:var(--accent-strong); }
-.flow2-dot { width:8px; height:8px; border-radius:50%; display:inline-block; background:var(--border-strong); }
-.flow2-dot.today { background:var(--accent); box-shadow:0 0 0 4px var(--accent-tint); }
-.flow2-row-anchor { display:none; }
-.flow2-name { color:var(--text-heading); font-size:.9rem; font-weight:680; line-height:1.15; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.flow2-meta { color:var(--text-muted); font-size:.72rem; margin-top:.18rem; line-height:1.25; }
-.flow2-meta.danger { color:var(--danger-text); }
-.flow2-meta.warn { color:#d9ae55; }
-.flow2-amount { font-size:1rem; font-weight:730; font-variant-numeric:tabular-nums; text-align:right; white-space:nowrap; }
-.flow2-match { margin-top:.18rem; text-align:right; color:var(--text-muted); font-size:.7rem; line-height:1.22; }
-.flow2-match.ok { color:var(--success); }
-.flow2-match.warn { color:#d9ae55; }
-.flow2-match.danger { color:var(--danger-text); }
-.flow2-paid { opacity:.58; }
-.flow2-income-details { margin:.35rem 0 .7rem 2.5rem; border-left:2px solid var(--accent); padding:.15rem 0 .15rem .8rem; }
-.flow2-income-line { display:grid; grid-template-columns:58px minmax(0,1fr) auto; gap:.55rem; align-items:center; padding:.38rem 0; border-bottom:1px solid var(--border); font-size:.76rem; }
-.flow2-income-line:last-child { border-bottom:0; }
-.flow2-selection { border:1px solid rgba(47,124,246,.34); background:linear-gradient(100deg, rgba(47,124,246,.12), var(--bg-card)); border-radius:13px; padding:.72rem .85rem; margin:.55rem 0 .9rem; }
-.flow2-selection strong { font-variant-numeric:tabular-nums; }
-.flow2-help { color:var(--text-muted); font-size:.73rem; margin:.35rem 0 .8rem; }
-.flow2-batch-note { border-left:3px solid var(--accent); padding-left:.75rem; margin:.35rem 0 .65rem; }
-
-/* Faz o container Streamlit das linhas se aproximar do card horizontal do mockup. */
-[data-testid="stVerticalBlockBorderWrapper"]:has(.flow2-row-anchor) {
-    border-color:var(--border) !important; border-radius:13px !important; background:rgba(255,255,255,.012) !important;
-}
-[data-testid="stVerticalBlockBorderWrapper"]:has(.flow2-row-anchor):hover { border-color:var(--border-strong) !important; }
-
-/* Home 2.0 — orientação antes de análise */
-.home2-head { margin:.2rem 0 1rem; }
-.home2-hello { font-size:1.65rem; font-weight:760; letter-spacing:-.035em; color:var(--text-heading); line-height:1.08; }
-.home2-sub { margin-top:.32rem; color:var(--text-muted); font-size:.9rem; }
-.home2-period { display:inline-flex; align-items:center; gap:.35rem; border:1px solid var(--border-strong); border-radius:9px; padding:.4rem .65rem; color:var(--text-muted); font-size:.78rem; }
-.home2-hero { border:1px solid var(--success-border); background:linear-gradient(100deg, var(--success-tint), var(--bg-card) 55%); border-radius:16px; padding:1.15rem 1.25rem; margin:.35rem 0 1rem; }
-.home2-hero-grid { display:grid; grid-template-columns:1.05fr 1fr; gap:1.2rem; align-items:center; }
-.home2-hero-side { border-left:1px solid var(--border); padding-left:1.2rem; }
-.home2-hero.warn { border-color:rgba(210,161,58,.38); background:linear-gradient(100deg, rgba(210,161,58,.10), var(--bg-card) 55%); }
-.home2-hero.danger { border-color:var(--danger-border); background:linear-gradient(100deg, var(--danger-tint), var(--bg-card) 55%); }
-.home2-eyebrow { color:var(--text-muted); font-size:.74rem; font-weight:650; letter-spacing:.02em; }
-.home2-income-name { margin-top:.28rem; color:var(--text-heading); font-size:1.08rem; font-weight:700; }
-.home2-income-value { margin-top:.18rem; font-size:1.8rem; font-weight:760; font-variant-numeric:tabular-nums; color:var(--success); letter-spacing:-.035em; }
-.home2-income-date { color:var(--text-muted); font-size:.78rem; }
-.home2-bridge-value { margin-top:.2rem; font-size:1.4rem; font-weight:720; font-variant-numeric:tabular-nums; color:var(--text-heading); }
-.home2-status { margin-top:.55rem; border-radius:10px; padding:.55rem .7rem; font-size:.79rem; line-height:1.35; }
-.home2-status.ok { background:var(--success-tint); color:var(--text-primary); }
-.home2-status.warn { background:rgba(210,161,58,.13); color:var(--text-primary); }
-.home2-status.danger { background:var(--danger-tint); color:var(--text-primary); }
-.home2-panel { border:1px solid var(--border); background:var(--bg-card); border-radius:16px; padding:1rem 1.05rem; margin:.55rem 0; }
-.home2-panel-title { font-size:1rem; font-weight:700; color:var(--text-heading); margin-bottom:.55rem; }
-.home2-alert-row { border-radius:11px; padding:.68rem .75rem; margin:.36rem 0; border:1px solid var(--border); background:rgba(255,255,255,.012); }
-.home2-alert-row.danger { background:var(--danger-tint); border-color:var(--danger-border); }
-.home2-alert-row.warn { background:rgba(210,161,58,.08); border-color:rgba(210,161,58,.25); }
-.home2-alert-row.info { background:var(--accent-tint); border-color:rgba(80,180,220,.22); }
-.home2-alert-name { font-weight:670; color:var(--text-heading); font-size:.87rem; }
-.home2-alert-meta { color:var(--text-muted); font-size:.75rem; margin-top:.1rem; }
-.home2-month-card { border:1px solid var(--border); border-radius:13px; background:var(--bg-card); padding:.9rem .95rem; min-height:104px; }
-.home2-month-card.green { background:linear-gradient(140deg, var(--success-tint), var(--bg-card)); }
-.home2-month-card.red { background:linear-gradient(140deg, var(--danger-tint), var(--bg-card)); }
-.home2-month-card.blue { background:linear-gradient(140deg, var(--accent-tint), var(--bg-card)); }
-.home2-month-value { font-size:1.32rem; font-weight:730; font-variant-numeric:tabular-nums; letter-spacing:-.025em; }
-.home2-month-label { color:var(--text-muted); font-size:.76rem; margin-top:.16rem; }
-.home2-forecast { border-left:1px solid var(--border); padding-left:.9rem; min-height:104px; }
-.home2-forecast-title { color:var(--text-muted); font-size:.72rem; }
-.home2-forecast-line { font-size:.8rem; font-weight:620; margin-top:.38rem; font-variant-numeric:tabular-nums; }
-.home2-timeline { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:.55rem; align-items:stretch; }
-.home2-event { border:1px solid var(--border); border-radius:11px; padding:.65rem .7rem; background:rgba(255,255,255,.012); min-height:94px; }
-.home2-event.today { border-color:rgba(80,180,220,.25); background:var(--accent-tint); }
-.home2-event.in { border-color:var(--success-border); background:var(--success-tint); }
-.home2-event.out { border-color:rgba(210,161,58,.26); background:rgba(210,161,58,.08); }
-.home2-event-date { font-size:.72rem; font-weight:700; color:var(--text-heading); }
-.home2-event-name { margin-top:.2rem; color:var(--text-muted); font-size:.72rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.home2-event-value { margin-top:.28rem; font-size:.8rem; font-weight:700; font-variant-numeric:tabular-nums; }
-.home2-quick-note { color:var(--text-muted); font-size:.75rem; margin-top:.1rem; }
-.home2-tip { border:1px solid rgba(80,180,220,.2); background:var(--accent-tint); border-radius:10px; padding:.55rem .75rem; color:var(--text-muted); font-size:.76rem; margin-top:.8rem; }
-@media (max-width:640px) {
-  .ux-value { font-size:1.1rem; }
-  .ux-card, .ux-card-strong { padding:.8rem .85rem; }
-  .ux-kpi { min-height:88px; padding:.8rem .85rem; }
-  .ux-kpi-value { font-size:1.16rem; }
-  .ux-flow-category { display:none; }
-  .ux-flow-value-main { font-size:.95rem; }
-  .home2-hello { font-size:1.35rem; }
-  .home2-income-value { font-size:1.5rem; }
-  .home2-hero-grid { grid-template-columns:1fr; }
-  .home2-hero-side { border-left:0; border-top:1px solid var(--border); padding-left:0; padding-top:.8rem; }
-  .home2-timeline { grid-template-columns:1fr 1fr; }
-  .home2-forecast { border-left:0; border-top:1px solid var(--border); padding-left:0; padding-top:.7rem; min-height:0; }
-  .flow2-title { font-size:1.4rem; }
-  .flow2-bridge-grid { grid-template-columns:1fr; gap:.55rem; }
-  .flow2-bridge-value { font-size:1.08rem; }
-  .flow2-income-details { margin-left:.35rem; }
-  .flow2-income-line { grid-template-columns:48px minmax(0,1fr) auto; }
-  [data-testid="stHorizontalBlock"]:has(.flow2-row-anchor) { flex-wrap:wrap !important; gap:.18rem !important; align-items:center !important; }
-  [data-testid="stHorizontalBlock"]:has(.flow2-row-anchor) > div:nth-child(1) { flex:0 0 32px !important; min-width:32px !important; }
-  [data-testid="stHorizontalBlock"]:has(.flow2-row-anchor) > div:nth-child(2) { flex:1 1 calc(100% - 42px) !important; min-width:180px !important; }
-  [data-testid="stHorizontalBlock"]:has(.flow2-row-anchor) > div:nth-child(3) { flex:1 1 58% !important; min-width:150px !important; }
-  [data-testid="stHorizontalBlock"]:has(.flow2-row-anchor) > div:nth-child(4) { flex:0 0 112px !important; min-width:112px !important; }
-  [data-testid="stHorizontalBlock"]:has(.flow2-row-anchor) > div:nth-child(5) { flex:0 0 42px !important; min-width:42px !important; }
-
-  .ux-dark-table { min-width:620px; font-size:.76rem; }
-  .ux-dark-table th, .ux-dark-table td { padding:.48rem .52rem; }
-  /* No Fluxo, mantém descrição e valor lado a lado; o botão desce inteiro. */
-  [data-testid="stHorizontalBlock"]:has(.ux-flow-row-anchor) {
-      flex-direction:row !important; flex-wrap:wrap !important; align-items:center !important; gap:.2rem !important;
-  }
-  [data-testid="stHorizontalBlock"]:has(.ux-flow-row-anchor) > div { min-width:0 !important; }
-  [data-testid="stHorizontalBlock"]:has(.ux-flow-row-anchor) > div:nth-child(1) { flex:0 0 34px !important; width:34px !important; }
-  [data-testid="stHorizontalBlock"]:has(.ux-flow-row-anchor) > div:nth-child(2) { flex:1 1 calc(100% - 154px) !important; width:auto !important; }
-  [data-testid="stHorizontalBlock"]:has(.ux-flow-row-anchor) > div:nth-child(3) { flex:0 0 112px !important; width:112px !important; }
-  [data-testid="stHorizontalBlock"]:has(.ux-flow-row-anchor) > div:nth-child(4) { flex:1 1 100% !important; width:100% !important; }
-}
-</style>
-""", unsafe_allow_html=True)
+style_block_565()
 
 
 # Planejamento 2.0 — leitura rápida de plano x realizado, sem tabelas na visão principal.
-st.markdown("""
-<style>
-.plan2-head { margin:.12rem 0 .8rem; }
-.plan2-title { font-size:1.7rem; font-weight:760; letter-spacing:-.035em; color:var(--text-heading); }
-.plan2-sub { margin-top:.22rem; color:var(--text-muted); font-size:.84rem; }
-.plan2-summary { border:1px solid var(--border); background:var(--bg-card); border-radius:16px; padding:1rem 1.05rem; min-height:154px; }
-.plan2-summary-top { display:flex; align-items:center; gap:.65rem; margin-bottom:.8rem; }
-.plan2-icon { width:38px; height:38px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:1.05rem; font-weight:800; }
-.plan2-icon.in { background:var(--success-tint); color:var(--success); }
-.plan2-icon.out { background:var(--danger-tint); color:var(--danger-text); }
-.plan2-icon.result { background:var(--accent-tint); color:var(--accent-strong); }
-.plan2-summary-name { font-weight:700; color:var(--text-heading); font-size:.94rem; }
-.plan2-pair { display:grid; grid-template-columns:1fr 1fr; gap:.7rem; }
-.plan2-small-label { color:var(--text-muted); font-size:.7rem; }
-.plan2-big { margin-top:.12rem; font-size:1.08rem; font-weight:720; font-variant-numeric:tabular-nums; }
-.plan2-delta { margin-top:.72rem; border-radius:9px; padding:.42rem .55rem; font-size:.76rem; font-weight:680; font-variant-numeric:tabular-nums; }
-.plan2-delta.good { background:var(--success-tint); color:var(--success); }
-.plan2-delta.bad { background:var(--danger-tint); color:var(--danger-text); }
-.plan2-delta.neutral { background:var(--accent-tint); color:var(--accent-strong); }
-.plan2-panel { border:1px solid var(--border); background:var(--bg-card); border-radius:16px; padding:1rem 1.05rem; margin:.65rem 0; }
-.plan2-panel-head { display:flex; justify-content:space-between; align-items:center; gap:1rem; margin-bottom:.55rem; }
-.plan2-panel-title { font-size:1rem; font-weight:720; color:var(--text-heading); }
-.plan2-panel-note { color:var(--text-muted); font-size:.72rem; }
-.plan2-row { display:grid; grid-template-columns:minmax(145px,.9fr) minmax(160px,1.55fr) minmax(145px,.7fr) minmax(120px,.58fr); gap:.8rem; align-items:center; padding:.62rem 0; border-top:1px solid var(--border); }
-.plan2-row:first-child { border-top:0; }
-.plan2-name { font-weight:650; color:var(--text-heading); font-size:.82rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.plan2-name-sub { margin-top:.1rem; color:var(--text-muted); font-size:.68rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.plan2-bar { height:7px; background:#20262c; border-radius:999px; overflow:hidden; }
-.plan2-fill { height:100%; border-radius:999px; }
-.plan2-fill.good { background:var(--success); }
-.plan2-fill.warn { background:#d2a13a; }
-.plan2-fill.bad { background:var(--danger); }
-.plan2-values { text-align:right; color:var(--text-muted); font-size:.73rem; font-variant-numeric:tabular-nums; white-space:nowrap; }
-.plan2-values b { color:var(--text-primary); font-weight:680; }
-.plan2-status { justify-self:end; border-radius:9px; padding:.28rem .48rem; font-size:.7rem; font-weight:680; white-space:nowrap; }
-.plan2-status.good { background:var(--success-tint); color:var(--success); }
-.plan2-status.warn { background:rgba(210,161,58,.13); color:#d9ae55; }
-.plan2-status.bad { background:var(--danger-tint); color:var(--danger-text); }
-.plan2-limit-row { display:grid; grid-template-columns:minmax(125px,.8fr) minmax(130px,1.1fr) 48px minmax(130px,.9fr); gap:.65rem; align-items:center; padding:.52rem 0; border-top:1px solid var(--border); }
-.plan2-limit-row:first-child { border-top:0; }
-.plan2-percent { font-size:.74rem; font-weight:720; font-variant-numeric:tabular-nums; text-align:right; }
-.plan2-debt-row { padding:.65rem 0; border-top:1px solid var(--border); }
-.plan2-debt-row:first-child { border-top:0; }
-.plan2-debt-head { display:flex; justify-content:space-between; align-items:flex-start; gap:.7rem; }
-.plan2-debt-name { font-weight:680; color:var(--text-heading); font-size:.84rem; }
-.plan2-debt-balance { font-weight:700; font-variant-numeric:tabular-nums; white-space:nowrap; }
-.plan2-debt-meta { display:flex; flex-wrap:wrap; gap:.35rem .8rem; color:var(--text-muted); font-size:.7rem; margin:.3rem 0 .35rem; }
-.plan2-debt-progress { height:6px; background:#20262c; border-radius:999px; overflow:hidden; }
-.plan2-debt-progress > span { display:block; height:100%; background:var(--accent); border-radius:999px; }
-@media (max-width:640px) {
-  .plan2-title { font-size:1.4rem; }
-  .plan2-summary { min-height:0; }
-  .plan2-row { grid-template-columns:1fr auto; gap:.38rem .7rem; }
-  .plan2-row .plan2-bar { grid-column:1 / -1; grid-row:2; }
-  .plan2-row .plan2-values { grid-column:1; grid-row:3; text-align:left; }
-  .plan2-row .plan2-status { grid-column:2; grid-row:3; }
-  .plan2-limit-row { grid-template-columns:1fr auto; }
-  .plan2-limit-row .plan2-bar { grid-column:1 / -1; }
-  .plan2-limit-row .plan2-percent { text-align:left; }
-}
-</style>
-""", unsafe_allow_html=True)
+style_block_781()
 
 # Refinamento visual 2.0 — aproxima o shell e o Planejamento do mockup aprovado.
-st.markdown("""
-<style>
-:root, .stApp {
-  --bg-page:#071018;
-  --bg-sidebar:#08121b;
-  --bg-card:#0d1822;
-  --bg-card-2:#101e29;
-  --border:rgba(130,157,176,.16);
-  --border-strong:rgba(130,157,176,.25);
-  --text-primary:#eef5f7;
-  --text-heading:#f7fbfc;
-  --text-muted:#8da2b2;
-  --text-faint:#607585;
-  --accent:#2dd4bf;
-  --accent-strong:#5eead4;
-  --accent-tint:rgba(45,212,191,.14);
-  --success:#39d98a;
-  --success-tint:rgba(57,217,138,.12);
-  --danger:#ff646f;
-  --danger-text:#ff7b84;
-  --danger-tint:rgba(255,100,111,.11);
-}
-
-/* Shell */
-.stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
-  background:
-    radial-gradient(900px 520px at 78% -12%, rgba(36,113,156,.12), transparent 62%),
-    linear-gradient(180deg,#071018 0%,#081119 46%,#070e15 100%) !important;
-}
-.block-container {
-  max-width:1500px !important;
-  padding-top:1.65rem !important;
-  padding-left:2rem !important;
-  padding-right:2rem !important;
-  padding-bottom:3rem !important;
-}
-section[data-testid="stSidebar"] {
-  width:252px !important; min-width:252px !important;
-  background:linear-gradient(180deg,#091520 0%,#08121b 66%,#071019 100%) !important;
-  border-right:1px solid rgba(120,150,170,.13) !important;
-  box-shadow:18px 0 45px rgba(0,0,0,.08);
-}
-section[data-testid="stSidebar"] > div { width:252px !important; }
-section[data-testid="stSidebar"] [data-testid="stSidebarContent"] { padding:1.25rem .78rem 1.1rem !important; }
-
-.brand2 { display:flex; align-items:center; gap:.72rem; padding:.22rem .3rem .55rem; }
-.brand2-mark {
-  width:34px;height:34px;border-radius:11px;display:flex;align-items:center;justify-content:center;
-  background:linear-gradient(145deg,rgba(45,212,191,.22),rgba(45,212,191,.06));
-  border:1px solid rgba(45,212,191,.22); color:var(--accent-strong)!important;
-  font-size:1.55rem;font-weight:800;line-height:1;transform:rotate(-12deg);
-  box-shadow:0 8px 25px rgba(45,212,191,.08);
-}
-.brand2-name { font-size:1.02rem;font-weight:760;letter-spacing:-.02em;color:var(--text-heading)!important;line-height:1.12; }
-.brand2-sub { margin-top:.18rem;font-size:.68rem;color:var(--text-muted)!important; }
-.brand2-version { margin:.1rem .34rem .65rem; font-size:.65rem;color:var(--text-faint)!important; }
-.sidebar-period { text-align:center;padding:.47rem .15rem;font-weight:650;color:var(--text-heading)!important;font-size:.78rem; }
-
-.nav-eyebrow { margin:1.05rem .45rem .42rem !important;font-size:.62rem!important;letter-spacing:.11em!important;color:#617687!important; }
-section[data-testid="stSidebar"] hr { border-color:rgba(125,151,169,.13)!important;margin:1rem .25rem!important; }
-section[data-testid="stSidebar"] .stButton { margin:.14rem 0; }
-section[data-testid="stSidebar"] .stButton button {
-  min-height:42px!important;padding:.55rem .72rem!important;border-radius:10px!important;
-  background:transparent!important;border:1px solid transparent!important;color:#b7c6d1!important;
-  font-size:.82rem!important;transition:background .14s ease,border-color .14s ease,transform .14s ease!important;
-}
-section[data-testid="stSidebar"] .stButton button:hover { background:rgba(255,255,255,.035)!important;border-color:rgba(126,154,174,.13)!important;transform:translateX(1px); }
-section[data-testid="stSidebar"] .stButton button[kind="primary"] {
-  background:linear-gradient(90deg,rgba(45,212,191,.18),rgba(45,212,191,.105))!important;
-  border:1px solid rgba(45,212,191,.18)!important;
-  box-shadow:inset 3px 0 0 var(--accent),0 8px 24px rgba(0,0,0,.08)!important;
-  color:#e9fffb!important;
-}
-section[data-testid="stSidebar"] .stButton button[kind="primary"] * { color:#e9fffb!important; }
-
-/* Controles */
-.stButton button { border-radius:10px!important; min-height:40px; }
-[data-baseweb="select"] > div, .stTextInput input, .stNumberInput input {
-  background:#0c1720!important;border-color:rgba(127,155,175,.2)!important;border-radius:11px!important;
-}
-
-/* Cabeçalho do Planejamento */
-.plan2-shell-head { margin:.05rem 0 1.05rem; }
-.plan2-head { margin:.05rem 0 0!important; }
-.plan2-title { font-size:2rem!important;font-weight:760!important;letter-spacing:-.045em!important;line-height:1.02;color:#f8fbfc!important; }
-.plan2-sub { margin-top:.34rem!important;font-size:.86rem!important;color:#8ba0af!important; }
-[data-testid="stHorizontalBlock"]:has(.plan2-period-anchor) { align-items:flex-start!important; }
-[data-testid="stVerticalBlock"]:has(.plan2-period-anchor) [data-baseweb="select"] > div {
-  background:linear-gradient(180deg,#10202c,#0e1b26)!important;border:1px solid rgba(116,151,174,.24)!important;
-  min-height:44px!important;border-radius:13px!important;box-shadow:0 8px 28px rgba(0,0,0,.13);
-}
-[data-testid="stVerticalBlock"]:has(.plan2-period-anchor) [data-baseweb="select"] span { color:#eaf3f6!important;font-weight:600!important;font-size:.8rem!important; }
-
-/* Tabs em pills */
-.stTabs [data-baseweb="tab-list"] {
-  width:max-content!important;max-width:100%;gap:3px!important;padding:4px!important;margin:.2rem 0 .9rem!important;
-  background:#0c1923!important;border:1px solid rgba(119,149,169,.12)!important;border-radius:999px!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.015);
-}
-.stTabs [data-baseweb="tab"] {
-  height:38px!important;padding:0 1.05rem!important;border-radius:999px!important;border:1px solid transparent!important;
-  background:transparent!important;color:#91a4b2!important;font-size:.79rem!important;
-}
-.stTabs [data-baseweb="tab"] p { color:inherit!important; }
-.stTabs [aria-selected="true"] {
-  background:linear-gradient(180deg,rgba(45,212,191,.18),rgba(45,212,191,.10))!important;
-  border-color:rgba(45,212,191,.55)!important;color:#effffc!important;
-  box-shadow:0 0 0 1px rgba(45,212,191,.08),0 0 22px rgba(45,212,191,.09)!important;
-}
-.stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"] { display:none!important; }
-
-/* Cards de resumo */
-.plan2-summary {
-  position:relative;overflow:hidden;border:1px solid rgba(125,151,170,.16)!important;
-  background:linear-gradient(155deg,rgba(18,34,46,.98),rgba(12,24,34,.98))!important;
-  border-radius:17px!important;padding:1.05rem 1.1rem!important;min-height:171px!important;
-  box-shadow:0 12px 30px rgba(0,0,0,.13),inset 0 1px 0 rgba(255,255,255,.018);
-}
-.plan2-summary::after { content:"";position:absolute;width:150px;height:150px;border-radius:50%;right:-65px;top:-78px;opacity:.24;filter:blur(1px); }
-.plan2-summary.income::after { background:radial-gradient(circle,rgba(45,212,191,.34),transparent 67%); }
-.plan2-summary.outcome::after { background:radial-gradient(circle,rgba(255,100,111,.29),transparent 67%); }
-.plan2-summary.result-card::after { background:radial-gradient(circle,rgba(56,189,248,.28),transparent 67%); }
-.plan2-summary-top { margin-bottom:.9rem!important;gap:.72rem!important;position:relative;z-index:1; }
-.plan2-icon { width:46px!important;height:46px!important;font-size:1.18rem!important;border:1px solid rgba(255,255,255,.035);box-shadow:inset 0 1px 0 rgba(255,255,255,.03); }
-.plan2-icon.in { background:rgba(45,212,191,.15)!important;color:#55e6d1!important; }
-.plan2-icon.out { background:rgba(255,100,111,.14)!important;color:#ff7d86!important; }
-.plan2-icon.result { background:rgba(56,189,248,.14)!important;color:#67cdf8!important; }
-.plan2-summary-name { font-size:.96rem!important;font-weight:720!important; }
-.plan2-pair { gap:0!important;position:relative;z-index:1; }
-.plan2-pair > div { padding-right:.85rem; }
-.plan2-pair > div + div { border-left:1px solid rgba(124,150,168,.15);padding-left:.95rem; }
-.plan2-small-label { font-size:.66rem!important;color:#8297a6!important; }
-.plan2-big { font-size:1.15rem!important;font-weight:750!important;color:#f2f7f9!important;margin-top:.16rem!important;letter-spacing:-.025em; }
-.plan2-delta {
-  position:relative;z-index:1;margin-top:.85rem!important;border-radius:10px!important;padding:.48rem .65rem!important;
-  font-size:.76rem!important;font-weight:720!important;
-}
-.plan2-delta.good { background:rgba(45,212,191,.12)!important;color:#53e4cf!important; }
-.plan2-delta.bad { background:rgba(255,100,111,.105)!important;color:#ff7e87!important; }
-.plan2-delta.neutral { background:rgba(89,132,161,.11)!important;color:#a9bfcd!important; }
-
-/* Painéis */
-div[data-testid="stVerticalBlockBorderWrapper"]:has(.plan2-panel-anchor) {
-  border:1px solid rgba(126,153,172,.15)!important;border-radius:17px!important;
-  background:linear-gradient(155deg,rgba(14,28,39,.97),rgba(10,21,30,.98))!important;
-  box-shadow:0 13px 34px rgba(0,0,0,.12),inset 0 1px 0 rgba(255,255,255,.016)!important;
-  overflow:hidden!important;
-}
-div[data-testid="stVerticalBlockBorderWrapper"]:has(.plan2-panel-anchor) > div { padding:1rem 1.08rem!important; }
-.plan2-panel-anchor { display:block;width:0;height:0;overflow:hidden; }
-.plan2-panel-head { margin-bottom:.58rem!important;padding-bottom:.56rem;border-bottom:1px solid rgba(125,151,170,.12); }
-.plan2-panel-title { font-size:1.02rem!important;font-weight:730!important;letter-spacing:-.02em; }
-.plan2-panel-note { color:#768b9a!important;font-size:.68rem!important; }
-.plan2-empty-inline { padding:.75rem .05rem .25rem;color:#7f94a3;font-size:.76rem; }
-.plan2-row { grid-template-columns:minmax(150px,.92fr) minmax(210px,1.45fr) minmax(155px,.72fr) minmax(118px,.55fr)!important;gap:.9rem!important;padding:.68rem .12rem!important;border-color:rgba(126,153,172,.10)!important; }
-.plan2-name { font-size:.79rem!important;font-weight:680!important; }
-.plan2-name-cell { display:flex;align-items:center;gap:.62rem;min-width:0; }
-.plan2-cat-icon { width:30px;height:30px;flex:0 0 30px;border-radius:9px;display:flex;align-items:center;justify-content:center;background:#12232f;border:1px solid rgba(118,150,171,.13);color:#9fb6c5;font-size:.68rem;font-weight:760;box-shadow:inset 0 1px 0 rgba(255,255,255,.02); }
-.plan2-name-sub { font-size:.63rem!important;color:#718695!important; }
-.plan2-bar,.plan2-debt-progress { background:#1b2a35!important;box-shadow:inset 0 1px 2px rgba(0,0,0,.22); }
-.plan2-bar { height:7px!important; }
-.plan2-fill.good { background:linear-gradient(90deg,#34d8c1,#50dfca)!important; }
-.plan2-fill.warn { background:linear-gradient(90deg,#f3b74f,#ffc866)!important; }
-.plan2-fill.bad { background:linear-gradient(90deg,#ff6671,#ff7f87)!important; }
-.plan2-values { font-size:.69rem!important;color:#718695!important; }
-.plan2-values b { color:#eaf1f4!important;font-weight:700!important; }
-.plan2-status { border-radius:9px!important;padding:.34rem .55rem!important;font-size:.66rem!important;font-weight:700!important; }
-.plan2-status.good { background:rgba(45,212,191,.105)!important;color:#4ee0cb!important; }
-.plan2-status.warn { background:rgba(243,183,79,.12)!important;color:#f5bf5c!important; }
-.plan2-status.bad { background:rgba(255,100,111,.11)!important;color:#ff7e87!important; }
-
-.plan2-limit-row { grid-template-columns:minmax(120px,.8fr) minmax(120px,1.05fr) 46px minmax(120px,.9fr)!important;padding:.58rem .05rem!important;border-color:rgba(126,153,172,.10)!important; }
-.plan2-percent { font-size:.7rem!important;color:#dfe9ed; }
-.plan2-debt-row { padding:.72rem .05rem!important;border-color:rgba(126,153,172,.10)!important; }
-.plan2-debt-head { align-items:center!important; }
-.plan2-debt-name-wrap { display:flex;align-items:center;gap:.62rem;min-width:0; }
-.plan2-debt-icon { width:34px;height:34px;flex:0 0 34px;border-radius:10px;display:flex;align-items:center;justify-content:center;background:rgba(45,212,191,.09);border:1px solid rgba(45,212,191,.13);color:#52dfcb;font-size:.9rem; }
-.plan2-debt-name { font-size:.8rem!important;font-weight:700!important; }
-.plan2-debt-balance { font-size:.87rem!important;color:#f1f6f8!important; }
-.plan2-debt-meta { font-size:.64rem!important;color:#78909f!important;gap:.4rem .9rem!important;margin:.35rem 0 .45rem!important; }
-.plan2-debt-progress { height:6px!important; }
-.plan2-debt-progress > span { background:linear-gradient(90deg,#2dd4bf,#55e5d1)!important; }
-
-/* Filtros e expansores das abas secundárias */
-div[data-testid="stExpander"] { background:rgba(12,25,35,.75)!important;border-color:rgba(126,153,172,.15)!important; }
-
-@media (max-width:900px) {
-  .block-container { padding-left:1.2rem!important;padding-right:1.2rem!important; }
-  .plan2-title { font-size:1.7rem!important; }
-  .plan2-row { grid-template-columns:1fr 1.4fr!important; }
-  .plan2-row .plan2-values { text-align:left!important; }
-  .plan2-row .plan2-status { justify-self:start!important; }
-}
-@media (max-width:640px) {
-  section[data-testid="stSidebar"] { width:242px!important;min-width:242px!important; }
-  section[data-testid="stSidebar"] > div { width:242px!important; }
-  .block-container { padding-top:1rem!important;padding-left:.85rem!important;padding-right:.85rem!important; }
-  .plan2-summary { min-height:0!important; }
-  .plan2-row { grid-template-columns:1fr auto!important; }
-  .stTabs [data-baseweb="tab"] { padding:0 .75rem!important; }
-}
-</style>
-""", unsafe_allow_html=True)
+style_block_845()
 
 
 # Rendas 2.0 — visual premium alinhado ao Planejamento 2.0.
-st.markdown("""
-<style>
-.income2-head { margin:.05rem 0 1.05rem; }
-.income2-title { font-size:2rem;font-weight:760;letter-spacing:-.045em;line-height:1.02;color:#f8fbfc; }
-.income2-sub { margin-top:.34rem;font-size:.86rem;color:#8ba0af; }
-[data-testid="stVerticalBlock"]:has(.income2-period-anchor) [data-baseweb="select"] > div {
-  background:linear-gradient(180deg,#10202c,#0e1b26)!important;border:1px solid rgba(116,151,174,.24)!important;
-  min-height:44px!important;border-radius:13px!important;box-shadow:0 8px 28px rgba(0,0,0,.13);
-}
-[data-testid="stVerticalBlock"]:has(.income2-period-anchor) [data-baseweb="select"] span { color:#eaf3f6!important;font-weight:600!important;font-size:.8rem!important; }
-.income2-kpi { position:relative;overflow:hidden;min-height:138px;padding:1rem 1.05rem;border-radius:17px;border:1px solid rgba(125,151,170,.16);background:linear-gradient(155deg,rgba(18,34,46,.98),rgba(12,24,34,.98));box-shadow:0 12px 30px rgba(0,0,0,.12),inset 0 1px 0 rgba(255,255,255,.018); }
-.income2-kpi-top { display:flex;align-items:center;gap:.72rem; }
-.income2-kpi-icon { width:43px;height:43px;border-radius:14px;display:flex;align-items:center;justify-content:center;font-size:1.12rem;font-weight:760; }
-.income2-kpi-icon.green { background:rgba(45,212,191,.15);color:#60ead6;border:1px solid rgba(45,212,191,.14); }
-.income2-kpi-icon.blue { background:rgba(56,189,248,.14);color:#65cef8;border:1px solid rgba(56,189,248,.14); }
-.income2-kpi-icon.amber { background:rgba(251,191,36,.14);color:#ffd064;border:1px solid rgba(251,191,36,.14); }
-.income2-kpi-icon.purple { background:rgba(167,139,250,.14);color:#b9a5ff;border:1px solid rgba(167,139,250,.14); }
-.income2-kpi-label { color:#c9d5dc;font-size:.78rem; }
-.income2-kpi-value { color:#f7fbfc;font-size:1.48rem;font-weight:760;letter-spacing:-.035em;margin-top:.08rem; }
-.income2-kpi-note { margin-top:.72rem;color:#869ba9;font-size:.7rem; }
-.income2-progress { height:8px;border-radius:99px;background:#142532;overflow:hidden;margin-top:.72rem; }
-.income2-progress span { display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,#2dd4bf,#5eead4); }
-.income2-progress.amber span { background:linear-gradient(90deg,#f5b84b,#ffd06d); }
-.income2-panel-anchor,.income2-source-anchor { display:block;width:0;height:0;overflow:hidden; }
-div[data-testid="stVerticalBlockBorderWrapper"]:has(.income2-panel-anchor) { border:1px solid rgba(126,153,172,.15)!important;border-radius:17px!important;background:linear-gradient(155deg,rgba(14,28,39,.97),rgba(10,21,30,.98))!important;box-shadow:0 13px 34px rgba(0,0,0,.12),inset 0 1px 0 rgba(255,255,255,.016)!important;overflow:hidden!important; }
-div[data-testid="stVerticalBlockBorderWrapper"]:has(.income2-panel-anchor) > div { padding:1rem 1.08rem!important; }
-div[data-testid="stVerticalBlockBorderWrapper"]:has(.income2-source-anchor) { border:1px solid rgba(125,153,172,.13)!important;border-radius:14px!important;background:linear-gradient(155deg,rgba(15,30,41,.92),rgba(12,24,34,.96))!important;box-shadow:none!important;margin:.42rem 0!important; }
-div[data-testid="stVerticalBlockBorderWrapper"]:has(.income2-source-anchor) > div { padding:.82rem .9rem!important; }
-.income2-panel-title { font-size:1.02rem;font-weight:730;letter-spacing:-.02em;color:#f2f7f9; }
-.income2-panel-note { font-size:.68rem;color:#768b9a; }
-.income2-source-name { font-size:.96rem;font-weight:720;color:#f1f6f8; }
-.income2-source-meta { margin-top:.18rem;font-size:.72rem;color:#8ca1af; }
-.income2-source-money { font-size:.8rem;color:#c8d6de; }
-.income2-source-money b { font-size:1.05rem;color:#f4f9fa; }
-.income2-badge { display:inline-flex;align-items:center;padding:.25rem .55rem;border-radius:999px;font-size:.64rem;font-weight:700;margin-left:.42rem; }
-.income2-badge.teal { background:rgba(45,212,191,.13);color:#59e4d0; }.income2-badge.blue { background:rgba(56,189,248,.12);color:#6ecdf4; }.income2-badge.amber { background:rgba(251,191,36,.12);color:#ffd069; }.income2-badge.purple { background:rgba(167,139,250,.12);color:#baa8ff; }
-.income2-status { display:inline-flex;padding:.28rem .58rem;border-radius:999px;font-size:.65rem;font-weight:720; }.income2-status.received { background:rgba(57,217,138,.12);color:#65e2a0; }.income2-status.expected { background:rgba(251,191,36,.12);color:#ffd16b; }.income2-status.partial { background:rgba(56,189,248,.12);color:#72d0f5; }
-.income2-timeline-row,.income2-progress-row { display:grid;align-items:center;gap:.7rem;padding:.66rem .05rem;border-top:1px solid rgba(124,151,169,.10); }.income2-timeline-row { grid-template-columns:62px minmax(130px,1fr) 105px 92px; }.income2-progress-row { grid-template-columns:minmax(130px,.9fr) minmax(150px,1.15fr) 150px; }
-.income2-date { color:#c9d6de;font-size:.74rem;font-weight:650; }.income2-name { color:#e9f1f4;font-size:.78rem;font-weight:620;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }.income2-value { color:#f4f8fa;font-size:.78rem;font-weight:720;text-align:right; }
-.income2-mini-bar { height:8px;border-radius:99px;background:#152632;overflow:hidden; }.income2-mini-bar span { display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,#2dd4bf,#5eead4); }.income2-mini-values { color:#9db0bc;font-size:.7rem;text-align:right;white-space:nowrap; }
-.income2-special-copy b { color:#eff6f8;font-size:.8rem; }.income2-special-copy span { color:#8095a4;font-size:.68rem;display:block;margin-top:.12rem; }
-@media(max-width:800px){ .income2-title{font-size:1.55rem}.income2-timeline-row{grid-template-columns:54px 1fr auto}.income2-timeline-row .income2-status{display:none}.income2-progress-row{grid-template-columns:1fr auto}.income2-progress-row .income2-mini-bar{grid-column:1/-1;grid-row:2}.income2-mini-values{grid-column:2;grid-row:1} }
-</style>
-""", unsafe_allow_html=True)
+style_block_1051()
 
 
 def _nav_btn(rotulo, key, destino=None, container=None):
@@ -1440,10 +328,6 @@ def render_empty_state(titulo, texto, icone="✓"):
     )
 
 
-def _altura_tabela(qtd_linhas, max_altura=430):
-    """Evita áreas vazias grandes/brancas no st.dataframe em tabelas pequenas."""
-    qtd = max(int(qtd_linhas or 0), 1)
-    return min(max_altura, 42 + (qtd * 36))
 
 
 def _render_tabela_escura(dataframe, currency_cols=None, numeric_cols=None, status_col=None):
@@ -1507,61 +391,12 @@ def _render_tabela_escura(dataframe, currency_cols=None, numeric_cols=None, stat
     st.markdown(tabela_html, unsafe_allow_html=True)
 
 
-def _totais_planejado_real(dataframe):
-    """Retorna planejado, realizado e diferença sem misturar os conceitos."""
-    if dataframe is None or dataframe.empty:
-        return 0.0, 0.0, 0.0
-    planejado = float(pd.to_numeric(dataframe['valor'], errors='coerce').fillna(0).sum())
-    pagos = dataframe[dataframe['pago'].fillna(0).astype(int) == 1]
-    realizado = float(pd.to_numeric(pagos['valor_pago'], errors='coerce').fillna(0).sum())
-    return planejado, realizado, realizado - planejado
 
 
-def _rotulo_comparativo(dataframe, tipo):
-    planejado, realizado, diferenca = _totais_planejado_real(dataframe)
-    nome_real = 'Recebido' if tipo == 'Entrada' else 'Pago'
-    sinal = '+' if diferenca > 0 else ''
-    return (f"Planejado R$ {format_brl(planejado)} · {nome_real} R$ {format_brl(realizado)} "
-            f"· Dif. {sinal}R$ {format_brl(diferenca)}")
 
 
 # Mais 2.0 — configurações organizadas em blocos, visual alinhado ao mockup.
-st.markdown("""
-<style>
-.more2-head { margin:.05rem 0 1.05rem;display:flex;justify-content:space-between;gap:1rem;align-items:flex-start; }
-.more2-title { font-size:2rem;font-weight:760;letter-spacing:-.045em;line-height:1.02;color:#f8fbfc; }
-.more2-sub { margin-top:.34rem;font-size:.86rem;color:#8ba0af; }
-.more2-profile { min-width:190px;border:1px solid rgba(124,151,170,.18);background:linear-gradient(155deg,#10202c,#0d1a24);border-radius:15px;padding:.7rem .85rem;box-shadow:0 10px 28px rgba(0,0,0,.12); }
-.more2-profile-name { color:#f3f8fa;font-size:.82rem;font-weight:700; }
-.more2-profile-sub { margin-top:.12rem;color:#7f95a4;font-size:.68rem; }
-.more2-section { margin:.8rem 0 1.15rem; }
-.more2-section-head { display:flex;align-items:center;gap:.72rem;margin:0 0 .62rem;padding:.05rem .08rem; }
-.more2-section-icon { width:42px;height:42px;flex:0 0 42px;border-radius:13px;display:flex;align-items:center;justify-content:center;font-size:1.05rem;background:rgba(45,212,191,.10);border:1px solid rgba(45,212,191,.13); }
-.more2-section-title { font-size:1.05rem;font-weight:740;color:#f3f8fa;letter-spacing:-.02em; }
-.more2-section-sub { margin-top:.1rem;color:#7e93a2;font-size:.7rem; }
-div[data-testid="stVerticalBlockBorderWrapper"]:has(.more2-card-anchor) { border:1px solid rgba(126,153,172,.15)!important;border-radius:15px!important;background:linear-gradient(155deg,rgba(17,32,44,.97),rgba(11,23,32,.98))!important;box-shadow:0 10px 28px rgba(0,0,0,.11),inset 0 1px 0 rgba(255,255,255,.016)!important;overflow:hidden!important; }
-div[data-testid="stVerticalBlockBorderWrapper"]:has(.more2-card-anchor) > div { padding:.72rem .78rem!important; }
-.more2-card-anchor { display:block;width:0;height:0;overflow:hidden; }
-.more2-card-copy { display:flex;align-items:center;gap:.72rem;min-height:52px; }
-.more2-card-icon { width:42px;height:42px;flex:0 0 42px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:1.05rem;border:1px solid rgba(255,255,255,.035); }
-.more2-card-icon.blue { background:rgba(96,165,250,.13);color:#9ec5ff; }
-.more2-card-icon.green { background:rgba(52,211,153,.13);color:#72e6bc; }
-.more2-card-icon.purple { background:rgba(168,85,247,.13);color:#c9a3ff; }
-.more2-card-icon.pink { background:rgba(244,114,182,.13);color:#ffabd4; }
-.more2-card-icon.amber { background:rgba(251,191,36,.13);color:#ffd370; }
-.more2-card-icon.orange { background:rgba(251,146,60,.13);color:#ffb47c; }
-.more2-card-title { color:#f0f6f8;font-size:.8rem;font-weight:710;line-height:1.2; }
-.more2-card-desc { margin-top:.14rem;color:#788d9c;font-size:.66rem;line-height:1.3; }
-div[data-testid="stVerticalBlockBorderWrapper"]:has(.more2-card-anchor) .stButton button { min-height:42px!important;border-radius:11px!important;font-size:1.05rem!important;background:rgba(255,255,255,.018)!important;border-color:rgba(124,151,170,.12)!important;color:#91a7b6!important; }
-div[data-testid="stVerticalBlockBorderWrapper"]:has(.more2-card-anchor) .stButton button:hover { background:rgba(45,212,191,.08)!important;border-color:rgba(45,212,191,.28)!important;color:#6ee7d5!important; }
-.more2-section-anchor { display:block;width:0;height:0;overflow:hidden; }
-div[data-testid="stVerticalBlockBorderWrapper"]:has(.more2-section-anchor) { border:1px solid rgba(126,153,172,.13)!important;background:linear-gradient(155deg,rgba(12,25,35,.74),rgba(9,19,27,.78))!important;border-radius:18px!important;box-shadow:0 12px 32px rgba(0,0,0,.10),inset 0 1px 0 rgba(255,255,255,.012)!important;margin-bottom:1rem!important; }
-div[data-testid="stVerticalBlockBorderWrapper"]:has(.more2-section-anchor) > div { padding:1rem 1rem .72rem!important; }
-.more2-back { color:#84a0b1;font-size:.72rem;margin-bottom:.6rem; }
-.more2-mini-note { color:#728897;font-size:.7rem;line-height:1.45; }
-@media(max-width:700px){ .more2-head{display:block}.more2-profile{margin-top:.8rem;min-width:0}.more2-title{font-size:1.65rem}div[data-testid="stVerticalBlockBorderWrapper"]:has(.more2-section-anchor)>div{padding:.75rem .7rem .55rem!important} }
-</style>
-""", unsafe_allow_html=True)
+style_block_1225()
 
 st.sidebar.markdown(
     "<div class='brand2'>"
@@ -1575,9 +410,10 @@ st.sidebar.markdown("<div class='brand2-version'>Versão 2.0 · Beta</div>", uns
 st.sidebar.divider()
 
 if "menu_atual" not in st.session_state:
-    _paginas_inicio = {"Início":"🏠 Início", "Fluxo":"📊 Fluxo e Prioridades", "Planejamento":"📑 Demonstrativo", "Rendas":"💰 Rendas"}
+    _paginas_inicio = {"Revisão semanal":"📅 Revisão semanal", "Início":"🏠 Início", "Fluxo":"📊 Fluxo e Prioridades", "Planejamento":"📑 Demonstrativo", "Rendas":"💰 Rendas"}
     st.session_state.menu_atual = _paginas_inicio.get(preferencia_get('pagina_inicial','Início'), "🏠 Início")
 
+_nav_btn("📅 Revisão semanal", "nav_semanal", "📅 Revisão semanal")
 _nav_btn("🏠 Início", "nav_inicio", "🏠 Início")
 _nav_btn("📋 Fluxo", "nav_fluxo", "📊 Fluxo e Prioridades")
 _nav_btn("💡 Planejamento", "nav_planejamento", "📑 Demonstrativo")
@@ -1591,7 +427,7 @@ if "sb_ano" not in st.session_state: st.session_state["sb_ano"] = hoje.year
 
 # No Planejamento 2.0 o período fica no cabeçalho, como no layout de produto.
 # Nas demais telas o controle lateral permanece para manter navegação rápida.
-if menu not in ("📑 Demonstrativo", "💰 Rendas"):
+if menu not in ("📑 Demonstrativo", "💰 Rendas", "📅 Revisão semanal"):
     st.sidebar.divider()
     st.sidebar.markdown("<div class='nav-eyebrow'>Período</div>", unsafe_allow_html=True)
     p1, p2, p3 = st.sidebar.columns([1, 3, 1])
@@ -1696,7 +532,7 @@ def _insert_dataframe(cur, tabela, df, colunas_permitidas, on_conflict=''):
 
 def _restaurar_lancamentos_legacy(df_v):
     cols = [
-        'id','tipo','categoria','subgrupo','descricao','valor','data_vencimento',
+        'compromisso_id','origem_evento','fonte_id','competencia_inferida','excecao_recorrencia','versao','id','tipo','categoria','subgrupo','descricao','valor','data_vencimento',
         'parcela_atual','total_parcelas','pago','compra_id','forma_pagamento',
         'prioridade','valor_pago','eh_estimativa','data_competencia','data_pagamento',
         'eh_orcamento','valor_orcamento'
@@ -1704,10 +540,16 @@ def _restaurar_lancamentos_legacy(df_v):
     with transaction() as cur:
         cur.execute("TRUNCATE TABLE pagamentos, recorrencias_geradas, lancamentos RESTART IDENTITY CASCADE")
         _insert_dataframe(cur, 'lancamentos', df_v, cols)
-        cur.execute("""INSERT INTO recorrencias_geradas (categoria_id, competencia)
-            SELECT CAST(SUBSTRING(l.compra_id FROM 5) AS INTEGER), DATE_TRUNC('month', l.data_vencimento)::date
-            FROM lancamentos l JOIN categorias_personalizadas c ON l.compra_id=('rec_' || c.id::text)
-            WHERE l.compra_id ~ '^rec_[0-9]+$' ON CONFLICT DO NOTHING""")
+        from agenda import adopt_legacy
+        adopt_legacy(cur)
+        from migrate import repair_recurrence_markers, migrate_envelopes
+        if 'competencia_inferida' not in df_v.columns:
+            cur.execute("UPDATE lancamentos SET competencia_inferida=TRUE WHERE data_competencia IS NULL OR (data_competencia=data_vencimento AND descricao NOT LIKE 'Plantão %%')")
+        repair_recurrence_markers(cur)
+        migrate_envelopes(cur)
+        from recurrences import recover_manual_rules
+        cur.execute('TRUNCATE series_manuais_geradas,series_manuais')
+        recover_manual_rules(cur)
         cur.execute("SELECT setval(pg_get_serial_sequence('lancamentos','id'), COALESCE((SELECT MAX(id) FROM lancamentos),1), (SELECT COUNT(*)>0 FROM lancamentos))")
     return True
 
@@ -1725,7 +567,6 @@ def importar_backup(arquivo):
             if problemas:
                 raise ValueError('; '.join(problemas[:10]))
             _restaurar_lancamentos_legacy(df_v)
-            _migrar_envelopes_legados()
             return True, "Backup CSV legado restaurado. Categorias/configurações existentes foram preservadas."
 
         from backup import read_snapshot
@@ -1735,8 +576,8 @@ def importar_backup(arquivo):
         if problemas:
             raise ValueError('; '.join(problemas[:10]))
 
-        cols_cat = ['id','tipo','categoria','subgrupo','valor_padrao','atraso_meses','dia_pagamento','is_recorrente','data_inicio','is_envelope','is_producao_variavel','modalidade_renda']
-        cols_lanc = ['requisicao_id','ajuste_pagamento_ids','fatura_id','id','tipo','categoria','subgrupo','descricao','valor','data_vencimento','parcela_atual','total_parcelas','pago','compra_id','forma_pagamento','prioridade','valor_pago','eh_estimativa','data_competencia','data_pagamento','eh_orcamento','valor_orcamento']
+        cols_cat = ['id','tipo','categoria','subgrupo','valor_padrao','atraso_meses','dia_pagamento','is_recorrente','data_inicio','is_envelope','is_producao_variavel','modalidade_renda','data_fim','descricao_padrao','forma_padrao','prioridade_padrao']
+        cols_lanc = ['compromisso_id','origem_evento','fonte_id','competencia_inferida','excecao_recorrencia','versao','requisicao_id','ajuste_pagamento_ids','fatura_id','id','tipo','categoria','subgrupo','descricao','valor','data_vencimento','parcela_atual','total_parcelas','pago','compra_id','forma_pagamento','prioridade','valor_pago','eh_estimativa','data_competencia','data_pagamento','eh_orcamento','valor_orcamento']
         cols_info = ['compra_id','credor','taxa_juros_mensal']
         cols_reserva = ['id','valor','atualizado_em']
         cols_pag = ['lancamento_id','valor','data_pagamento','origem','criado_em']
@@ -1745,7 +586,7 @@ def importar_backup(arquivo):
         cols_pref = ['chave','valor','atualizado_em']
 
         with transaction() as cur:
-            cur.execute("TRUNCATE TABLE auditoria, pagamentos, recorrencias_geradas, orcamentos_categorias, preferencias_app, info_dividas, reserva_emergencia, lancamentos, faturas, cartoes, categorias_personalizadas RESTART IDENTITY CASCADE")
+            cur.execute("TRUNCATE TABLE agenda_eventos, series_manuais_geradas, series_manuais, auditoria, pagamentos, recorrencias_geradas, orcamentos_categorias, preferencias_app, info_dividas, reserva_emergencia, lancamentos, faturas, cartoes, categorias_personalizadas RESTART IDENTITY CASCADE")
             _insert_dataframe(cur, 'categorias_personalizadas', dfs['categorias_personalizadas.csv'], cols_cat)
             _insert_dataframe(cur, 'cartoes', dfs.get('cartoes.csv',pd.DataFrame()), ['id','nome','dia_fechamento','dia_vencimento'])
             _insert_dataframe(cur, 'faturas', dfs.get('faturas.csv',pd.DataFrame()), ['id','cartao_id','vencimento'])
@@ -1756,7 +597,12 @@ def importar_backup(arquivo):
                 if col in aud: aud[col]=aud[col].map(lambda v: Json(v) if isinstance(v,dict) else None)
             _insert_dataframe(cur, 'auditoria', aud, ['id','entidade','operacao','anterior','posterior','ator','criado_em'])
             cur.execute("SELECT setval(pg_get_serial_sequence('auditoria','id'), COALESCE((SELECT MAX(id) FROM auditoria),1), (SELECT COUNT(*)>0 FROM auditoria))")
+            _insert_dataframe(cur,'agenda_eventos',dfs.get('agenda_eventos.csv'),['id','titulo','inicio','fim','tipo','local','origem','chave_externa','status'])
             _insert_dataframe(cur, 'lancamentos', df_lanc, cols_lanc)
+            from agenda import adopt_legacy
+            adopt_legacy(cur)
+            _insert_dataframe(cur, 'series_manuais', dfs.get('series_manuais.csv'), ['compra_id','tipo','categoria','subgrupo','descricao','valor','inicio','fim','dia','forma_pagamento','prioridade','atraso_meses'])
+            _insert_dataframe(cur, 'series_manuais_geradas', dfs.get('series_manuais_geradas.csv'), ['compra_id','competencia'])
             _insert_dataframe(cur, 'info_dividas', dfs['info_dividas.csv'], cols_info, 'ON CONFLICT (compra_id) DO UPDATE SET credor=EXCLUDED.credor, taxa_juros_mensal=EXCLUDED.taxa_juros_mensal')
             _insert_dataframe(cur, 'reserva_emergencia', dfs['reserva_emergencia.csv'], cols_reserva, 'ON CONFLICT (id) DO UPDATE SET valor=EXCLUDED.valor, atualizado_em=EXCLUDED.atualizado_em')
             _insert_dataframe(cur, 'pagamentos', dfs['pagamentos.csv'], cols_pag, 'ON CONFLICT (lancamento_id, origem) DO UPDATE SET valor=EXCLUDED.valor, data_pagamento=EXCLUDED.data_pagamento')
@@ -1770,8 +616,14 @@ def importar_backup(arquivo):
             cur.execute("SELECT setval(pg_get_serial_sequence('orcamentos_categorias','id'), COALESCE((SELECT MAX(id) FROM orcamentos_categorias),1), (SELECT COUNT(*)>0 FROM orcamentos_categorias))")
             for table in ['cartoes','faturas']:
                 cur.execute(sql.SQL("SELECT setval(pg_get_serial_sequence(%s,'id'), COALESCE((SELECT MAX(id) FROM {}),1), (SELECT COUNT(*)>0 FROM {}))").format(sql.Identifier(table),sql.Identifier(table)),(table,))
-            from migrate import migrate_envelopes
+            from migrate import migrate_envelopes, repair_recurrence_markers
             migrate_envelopes(cur)
+            if 'competencia_inferida' not in df_lanc.columns:
+                cur.execute("UPDATE lancamentos SET competencia_inferida=TRUE WHERE data_competencia IS NULL OR (data_competencia=data_vencimento AND descricao NOT LIKE 'Plantão %%')")
+            cur.execute("UPDATE lancamentos l SET fonte_id=c.id FROM categorias_personalizadas c WHERE l.compra_id='rec_'||c.id::text AND l.fonte_id IS NULL")
+            repair_recurrence_markers(cur)
+            from recurrences import recover_manual_rules
+            recover_manual_rules(cur)
 
         return True, "Backup completo restaurado de forma atômica."
     except Exception as e:
@@ -1780,9 +632,9 @@ def importar_backup(arquivo):
 
 # A interface de backup foi movida para a página dedicada em Configurações.
 
-for deslocamento in range(3):
-    alvo = pd.Timestamp(ano_selecionado, mes_selecionado, 1) + pd.DateOffset(months=deslocamento)
-    processar_recorrencias_lazy(alvo.month, alvo.year)
+referencia_recorrencia = hoje if menu == "📅 Revisão semanal" else datetime.date(ano_selecionado, mes_selecionado, 1)
+periodos_recorrencia = [pd.Timestamp(referencia_recorrencia.replace(day=1)) + pd.DateOffset(months=i) for i in range(3)]
+processar_recorrencias_periodos([(p.month, p.year) for p in periodos_recorrencia])
 dia_maximo_alvo = calendar.monthrange(ano_selecionado, mes_selecionado)[1]
 data_contexto_ativo = datetime.date(ano_selecionado, mes_selecionado, min(hoje.day, dia_maximo_alvo))
 inicio_periodo, fim_periodo = limites_mes(mes_selecionado, ano_selecionado)
@@ -2046,8 +898,6 @@ def renderizar_wizard_configuracao():
 # =================================================================
 
 
-def _valor_previsto_linha(r):
-    return float_seguro(r.get('valor'))
 
 
 def _sub_norm(v):
@@ -2067,14 +917,6 @@ def _total_despesa_projetada(df):
     return float(d.apply(lambda r: float(r['valor_pago']) if int_seguro(r.get('pago')) == 1 else float(r['valor']), axis=1).sum())
 
 
-def _total_despesa_planejada(df):
-    """Compatibilidade: soma lançamentos; o Planejamento 2.0 usa orçamento por categoria."""
-    if df is None or df.empty:
-        return 0.0
-    d = df[df['tipo'] == 'Despesa'].copy()
-    if d.empty:
-        return 0.0
-    return float(pd.to_numeric(d['valor'], errors='coerce').fillna(0).sum())
 
 
 
@@ -2157,219 +999,6 @@ def _montar_plano_pagamentos(df_ops, ano, mes):
     return finance._montar_plano_pagamentos(df_ops, ano, mes, hoje=hoje)
 
 
-def _render_plano_pagamentos(df_ops, ano, mes):
-    """Renderiza o casamento renda → contas como informação principal do Fluxo."""
-    _referencia_cobertura()
-    plano = _montar_plano_pagamentos(df_ops, ano, mes)
-    fontes = plano['fontes']
-    contas = plano['contas']
-    pendentes = [c for c in contas if not c['pago']]
-
-    if not fontes and not pendentes:
-        render_empty_state("Nada para planejar", "Cadastre entradas e contas reais neste período para montar a cobertura do mês.", "◎")
-        return
-
-    total_pendente = round(sum(c['valor'] for c in pendentes), 2)
-    risco_total = round(sum(c['risco_valor'] for c in plano['risco_contas']), 2)
-    coberto_prazo = max(round(total_pendente - risco_total, 2), 0.0)
-    pct_coberto = (coberto_prazo / total_pendente * 100.0) if total_pendente > 0 else 100.0
-    n_risco = len(plano['risco_contas'])
-
-    st.markdown("### Cobertura do mês")
-    st.caption("Veja qual recebimento sustenta cada conta. O cálculo usa apenas o que está registrado no app — não é saldo bancário.")
-
-    s1, s2, s3 = st.columns(3)
-    with s1:
-        st.markdown(
-            f"<div class='ux-cover-summary'><div class='ux-cover-label'>Cobertura no prazo</div>"
-            f"<div class='ux-cover-value ux-positive'>R$ {format_brl(coberto_prazo)}</div>"
-            f"<div class='ux-cover-note'>de R$ {format_brl(total_pendente)} · {pct_coberto:.0f}% das contas pendentes</div></div>",
-            unsafe_allow_html=True,
-        )
-    with s2:
-        tom_risco = "ux-negative" if risco_total > 0.004 else "ux-positive"
-        st.markdown(
-            f"<div class='ux-cover-summary'><div class='ux-cover-label'>Em risco de data</div>"
-            f"<div class='ux-cover-value {tom_risco}'>R$ {format_brl(risco_total)}</div>"
-            f"<div class='ux-cover-note'>{n_risco} conta(s) dependem de dinheiro que chega tarde</div></div>",
-            unsafe_allow_html=True,
-        )
-    with s3:
-        st.markdown(
-            f"<div class='ux-cover-summary'><div class='ux-cover-label'>Colchão necessário</div>"
-            f"<div class='ux-cover-value'>R$ {format_brl(plano['reserva_sugerida'])}</div>"
-            f"<div class='ux-cover-note'>reserva de virada com 10% de margem</div></div>",
-            unsafe_allow_html=True,
-        )
-
-    if n_risco:
-        st.markdown(
-            f"<div class='ux-cover-alert'><b>⚠️ {n_risco} conta(s) dependem de uma renda que entra depois do vencimento.</b> "
-            f"Os conflitos aparecem diretamente abaixo da fonte de renda correspondente.</div>",
-            unsafe_allow_html=True,
-        )
-    elif pendentes:
-        st.markdown(
-            "<div class='ux-cover-ok'><b>✓ Todas as contas pendentes têm cobertura registrada até o vencimento.</b></div>",
-            unsafe_allow_html=True,
-        )
-
-    if plano['recebido_nao_alocado'] > 0.004:
-        st.markdown(
-            f"<div class='ux-secondary-note'>Dos recebimentos já confirmados, <b>R$ {format_brl(plano['recebido_nao_alocado'])}</b> "
-            f"ainda não estão comprometidos com contas cadastradas.</div>",
-            unsafe_allow_html=True,
-        )
-
-    st.markdown("### Casamento de rendas")
-    visao = st.radio(
-        "Organizar por",
-        ["Por renda", "Por vencimento"],
-        horizontal=True,
-        label_visibility="collapsed",
-        key=f"cobertura_visao_{ano}_{mes}",
-    )
-
-    def _status_fonte(fonte):
-        futuros = [x for x in fonte['compromissos'] if not x['pago']]
-        conflito = any(x['vencimento'] < fonte['data'] for x in futuros)
-        uso = max(fonte['valor'] - fonte['restante'], 0.0)
-        taxa = (uso / fonte['valor']) if fonte['valor'] > 0 else 0.0
-        if conflito:
-            return "🔴 Conflito de data", "danger", taxa
-        if taxa >= 0.85:
-            return "🟡 Quase toda comprometida", "warn", taxa
-        return "🟢 Cobertura saudável", "ok", taxa
-
-    def _render_fonte(fonte):
-        compromissos_futuros = sorted(
-            [x for x in fonte['compromissos'] if not x['pago']],
-            key=lambda x: (x['vencimento'], x['descricao'])
-        )
-        usados = round(sum(x['valor'] for x in fonte['compromissos'] if x['pago']), 2)
-        comprometido = round(sum(x['valor'] for x in compromissos_futuros), 2)
-        nao_comprometido = max(round(fonte['restante'], 2), 0.0)
-        status_txt, status_tom, taxa = _status_fonte(fonte)
-        bar_cls = {"danger":"ux-cover-fill-danger", "warn":"ux-cover-fill-warn", "ok":"ux-cover-fill-ok"}[status_tom]
-        badge_status = "ux-source-received" if fonte['recebido'] else "ux-source-planned"
-        badge_txt = "RECEBIDO" if fonte['recebido'] else "PREVISTO"
-        status_badge = {"danger":"ux-source-risk", "warn":"ux-source-attn", "ok":"ux-source-ok"}[status_tom]
-        pct_bar = min(max(taxa * 100.0, 0.0), 100.0)
-
-        with st.container(border=True):
-            h1, h2 = st.columns([4, 1.45])
-            with h1:
-                st.markdown(
-                    f"<div class='ux-income-name'>{'✓' if fonte['recebido'] else '◷'} {fonte['descricao']} "
-                    f"<span class='ux-source-badge {badge_status}'>{badge_txt}</span> "
-                    f"<span class='ux-source-badge {status_badge}'>{status_txt}</span></div>",
-                    unsafe_allow_html=True,
-                )
-                st.markdown(
-                    f"<div class='ux-income-meta'>{fonte['data'].strftime('%d/%m/%Y')} · "
-                    f"Recebimento de R$ {format_brl(fonte['valor'])}</div>", unsafe_allow_html=True
-                )
-            with h2:
-                st.markdown(
-                    f"<div style='text-align:right'><div class='ux-cover-label'>Não comprometido</div>"
-                    f"<div class='ux-income-amount'>R$ {format_brl(nao_comprometido)}</div></div>", unsafe_allow_html=True
-                )
-
-            st.markdown(
-                f"<div class='ux-income-stats'>"
-                + (f"<span>Já utilizado <b>R$ {format_brl(usados)}</b></span>" if fonte['recebido'] and usados > 0.004 else "")
-                + f"<span>Próximas contas <b>R$ {format_brl(comprometido)}</b></span>"
-                + f"<span>Comprometimento <b>{taxa*100:.0f}%</b></span></div>"
-                f"<div class='ux-cover-bar'><div class='{bar_cls}' style='width:{pct_bar:.1f}%'></div></div>",
-                unsafe_allow_html=True,
-            )
-
-            if compromissos_futuros:
-                for item in compromissos_futuros:
-                    dias_conflito = (fonte['data'] - item['vencimento']).days
-                    conflito = dias_conflito > 0
-                    alerta = f"<div class='ux-match-warning'>⚠ vence {dias_conflito} dia(s) antes desta renda</div>" if conflito else ""
-                    st.markdown(
-                        f"<div class='ux-match-line'><div class='ux-match-date'>{item['vencimento'].strftime('%d/%m')}</div>"
-                        f"<div><div class='ux-match-desc'>{item['descricao']}</div>{alerta}</div>"
-                        f"<div class='ux-match-value'>R$ {format_brl(item['valor'])}</div></div>",
-                        unsafe_allow_html=True,
-                    )
-            else:
-                st.caption("Nenhuma conta futura foi atribuída a este recebimento.")
-
-    if visao == "Por renda":
-        # Fontes já totalmente consumidas por pagamentos passados não ajudam na decisão
-        # das próximas contas e ficam fora da visão principal para reduzir ruído.
-        recebidas = [
-            f for f in fontes if f['recebido'] and (
-                f['restante'] > 0.004 or any(not x['pago'] for x in f['compromissos'])
-            )
-        ]
-        previstas = [f for f in fontes if not f['recebido']]
-
-        if recebidas:
-            st.markdown("#### Dinheiro já recebido")
-            st.caption("Fontes confirmadas que ainda têm valor não comprometido ou sustentam próximas contas.")
-            for fonte in recebidas:
-                _render_fonte(fonte)
-
-        if previstas:
-            st.markdown("#### Próximos recebimentos")
-            st.caption("Receitas ainda previstas. Conflitos de vencimento aparecem dentro do próprio casamento.")
-            for fonte in previstas:
-                _render_fonte(fonte)
-
-        if not fontes:
-            st.info("Nenhuma fonte de renda foi registrada neste período.")
-
-    else:
-        st.markdown("#### Contas por vencimento")
-        st.caption("A mesma cobertura vista pela ordem em que as contas precisam ser pagas.")
-        if not pendentes:
-            render_empty_state("Nenhuma conta pendente", "As contas reais deste período já foram baixadas.", "✓")
-        else:
-            for conta in sorted(pendentes, key=lambda x: (x['vencimento'], prioridades_map.get(x['prioridade'], 2), x['descricao'])):
-                alocs = conta['alocacoes']
-                partes = []
-                tem_tardia = False
-                for a in alocs:
-                    tardia = a['tipo'] == 'apos_vencimento'
-                    tem_tardia = tem_tardia or tardia
-                    partes.append(f"{a['fonte']} · {a['data'].strftime('%d/%m')} · R$ {format_brl(a['valor'])}" + (" ⚠️" if tardia else ""))
-                fonte_txt = " + ".join(partes) if partes else "Sem fonte registrada"
-                with st.container(border=True):
-                    c1, c2 = st.columns([4.2, 1.2])
-                    c1.markdown(f"**{conta['vencimento'].strftime('%d/%m')} · {conta['descricao']}**")
-                    c1.caption(f"Fonte: {fonte_txt}")
-                    if tem_tardia:
-                        c1.caption("⚠️ Parte da cobertura entra depois do vencimento.")
-                    if conta['descoberto'] > 0.004:
-                        c1.caption(f"🔴 Ainda sem cobertura no mês: R$ {format_brl(conta['descoberto'])}")
-                    c2.markdown(f"<div class='ux-income-amount' style='text-align:right'>R$ {format_brl(conta['valor'])}</div>", unsafe_allow_html=True)
-
-    sem_cobertura = [c for c in pendentes if c['descoberto'] > 0.004]
-    if sem_cobertura:
-        st.markdown("### Sem cobertura registrada")
-        st.caption("Estas contas continuam sem uma fonte suficiente mesmo considerando os recebimentos previstos do mês.")
-        for conta in sem_cobertura:
-            st.markdown(
-                f"<div class='ux-cover-alert'><b>{conta['vencimento'].strftime('%d/%m')} · {conta['descricao']}</b> · "
-                f"R$ {format_brl(conta['descoberto'])} ainda sem cobertura.</div>", unsafe_allow_html=True
-            )
-
-    with st.expander("Entender o colchão necessário", expanded=False):
-        st.write(
-            "É o valor necessário para atravessar os dias em que contas vencem antes das entradas correspondentes. "
-            "Ele não é reserva de emergência e não representa saldo bancário."
-        )
-        st.metric("Mínimo calculado", f"R$ {format_brl(plano['reserva_minima'])}")
-        st.metric("Meta com 10% de margem", f"R$ {format_brl(plano['reserva_sugerida'])}")
-        if plano['uso_externo_historico'] > 0.004:
-            st.caption(
-                f"Pagamentos já realizados indicam R$ {format_brl(plano['uso_externo_historico'])} de recursos "
-                "que não vieram das entradas recebidas registradas neste mês."
-            )
 
 
 
@@ -2832,12 +1461,12 @@ def _dados_caixa():
     return fetch_dataframe("SELECT * FROM lancamentos WHERE pago=1 AND data_pagamento >= %s AND data_pagamento < %s AND data_pagamento <= %s", (inicio_periodo, fim_periodo, hoje))
 
 
-def _dados_operacionais(limite):
-    # Outstanding obligations never disappear at the month boundary.
+def _dados_operacionais(dados_mes=None):
+    if dados_mes is not None:
+        return dados_mes.copy()
     return fetch_dataframe("""SELECT * FROM lancamentos
-        WHERE (pago=0 AND data_vencimento < %s)
-           OR (pago=1 AND data_pagamento >= %s AND data_pagamento < %s AND data_pagamento <= %s)
-        ORDER BY data_vencimento,id""", (limite,inicio_periodo,limite,hoje))
+        WHERE data_vencimento >= %s AND data_vencimento < %s
+        ORDER BY data_vencimento,id""", (inicio_periodo,fim_periodo))
 
 
 def _dados_mes():
@@ -2982,8 +1611,8 @@ def _planejamento_resumo(df, ano=None, mes=None, unidades=None):
     return {'receita_planejada':rec_plan,'receita_realizada':rec_real,'despesa_planejada':desp_plan,'despesa_realizada':desp_real,'resultado_planejado':rec_plan-desp_plan,'resultado_realizado':rec_real-desp_real}
 
 
-def _planejamento_orcamentos(df, ano=None, mes=None):
-    unidades = _planejamento_unidades(df, ano, mes)
+def _planejamento_orcamentos(df, ano=None, mes=None, unidades=None):
+    unidades = unidades if unidades is not None else _planejamento_unidades(df, ano, mes)
     if unidades.empty:
         return pd.DataFrame(columns=['categoria','subgrupo','nome','orcamento','realizado','disponivel','percentual'])
     o = unidades[unidades['tem_orcamento']].copy()
@@ -2997,8 +1626,11 @@ def _planejamento_orcamentos(df, ano=None, mes=None):
 def _planejamento_dividas():
     """Resumo das compras parceladas para a aba Planejamento > Dívidas."""
     dd = fetch_dataframe("""
-        SELECT compra_id, categoria, subgrupo, MIN(descricao) descricao,
+        SELECT compra_id, MIN(categoria) categoria, MIN(subgrupo) subgrupo, MIN(descricao) descricao,
                SUM(valor) valor_total,
+               SUM(CASE WHEN pago=0 THEN valor ELSE 0 END) saldo_aberto,
+               COUNT(*) parcelas_cadastradas,
+               SUM(CASE WHEN pago=0 THEN 1 ELSE 0 END) parcelas_abertas,
                SUM(CASE WHEN pago=1 THEN valor_pago ELSE 0 END) valor_pago_total,
                MAX(total_parcelas) total_parcelas,
                SUM(CASE WHEN pago=1 THEN 1 ELSE 0 END) parcelas_pagas,
@@ -3007,7 +1639,7 @@ def _planejamento_dividas():
                MIN(CASE WHEN pago=0 THEN valor END) parcela_referencia
         FROM lancamentos
         WHERE tipo='Despesa' AND total_parcelas>1 AND total_parcelas!=999 AND compra_id IS NOT NULL
-        GROUP BY compra_id,categoria,subgrupo
+        GROUP BY compra_id
         ORDER BY data_fim
     """)
     if dd.empty:
@@ -3022,9 +1654,9 @@ def _planejamento_dividas():
         dd[col] = pd.to_numeric(dd[col], errors='coerce').fillna(0.0)
     for col in ['total_parcelas','parcelas_pagas']:
         dd[col] = pd.to_numeric(dd[col], errors='coerce').fillna(0).astype(int)
-    dd['saldo'] = (dd['valor_total'] - dd['valor_pago_total']).clip(lower=0.0)
-    dd['parcelas_restantes'] = (dd['total_parcelas'] - dd['parcelas_pagas']).clip(lower=0)
-    dd['progresso'] = dd.apply(lambda r: min(max(r['parcelas_pagas'] / r['total_parcelas'], 0.0), 1.0) if r['total_parcelas'] else 0.0, axis=1)
+    dd['saldo'] = pd.to_numeric(dd['saldo_aberto'], errors='coerce').fillna(0).clip(lower=0.0)
+    dd['parcelas_restantes'] = dd['parcelas_abertas'].astype(int)
+    dd['progresso'] = dd.apply(lambda r: min(max(r['parcelas_pagas'] / r['parcelas_cadastradas'], 0.0), 1.0) if r['total_parcelas'] else 0.0, axis=1)
     dd['nome'] = dd.apply(lambda r: str(r['credor']).strip() if pd.notna(r.get('credor')) and str(r.get('credor')).strip() else str(r.get('descricao') or r.get('subgrupo') or 'Dívida'), axis=1)
     return dd
 
@@ -3178,10 +1810,7 @@ def _rendas_fontes_periodo(df_mes, ano, mes):
         esperado=float(grp['valor'].sum()) if not grp.empty else 0.0; realizado=float(grp.loc[grp['pago']==1,'valor_pago'].sum()) if not grp.empty else 0.0; pendente=float(grp.loc[grp['pago']==0,'valor'].sum()) if not grp.empty else 0.0
         recebimentos_fonte = caixa_rendas[(caixa_rendas['tipo']=='Entrada') & (caixa_rendas['categoria']==f['categoria']) & (caixa_rendas['subgrupo'].fillna('')==f['subgrupo'])]
         realizado = float(recebimentos_fonte['valor_pago'].sum())
-        if esperado<=0.004 and f['is_recorrente']==1 and not f['especializada'] and f['valor_padrao']>0:
-            di=pd.to_datetime(f.get('data_inicio'),errors='coerce')
-            if pd.isna(di) or di.date() <= datetime.date(int(ano),int(mes),calendar.monthrange(int(ano),int(mes))[1]): esperado=f['valor_padrao']; pendente=max(esperado-realizado,0.0)
-        f['quantidade_plantoes']=int(grp['descricao'].str.match(r'(?i)^plant[ãa]o\s',na=False).sum()) if not grp.empty else 0
+        f['quantidade_plantoes']=int((grp['origem_evento'].eq('plantao') | (grp['compromisso_id'].isna() & grp['descricao'].str.match(r'(?i)^plant[ãa]o\s',na=False))).sum()) if not grp.empty else 0
         prox=None
         if not grp.empty:
             fut=grp[grp['pago']==0].sort_values('data_vencimento')
@@ -3223,11 +1852,56 @@ if st.session_state.get('wizard_ativo'):
 # -----------------------------------------------------------------
 # INÍCIO
 # -----------------------------------------------------------------
+elif menu == "📅 Revisão semanal":
+    fim_janela = hoje + datetime.timedelta(days=13)
+    inicio_revisao = hoje - datetime.timedelta(days=6)
+    cabecalho_pagina("Revisão semanal", "")
+    st.caption("Confira no extrato o que foi pago e recebido. As baixas feitas no Fluxo aparecem aqui.")
+    modo = st.radio("Mostrar", ["Próximos 14 dias", "Baixas da semana"], horizontal=True)
+    if modo == "Próximos 14 dias":
+        st.caption(f"{hoje:%d/%m} a {fim_janela:%d/%m} · pelo vencimento")
+        pendentes = fetch_dataframe("""
+            SELECT l.*, c.nome AS cartao_nome
+            FROM lancamentos l
+            LEFT JOIN faturas f ON f.id = l.fatura_id
+            LEFT JOIN cartoes c ON c.id = f.cartao_id
+            WHERE l.pago = 0 AND COALESCE(l.eh_orcamento, 0) = 0
+              AND l.data_vencimento <= %s
+            ORDER BY l.data_vencimento, l.id
+        """, (fim_janela,), raise_on_error=True)
+        linhas = finance._consolidar_operacional(pendentes, consolidar_cartao=True, hoje=hoje)
+        vencidas = linhas[linhas['atrasado'].astype(bool)]
+        proximas = linhas[~linhas['atrasado'].astype(bool)].sort_values('data_vencimento', kind='stable')
+        for tipo, titulo in [('Despesa', 'A pagar'), ('Entrada', 'A receber')]:
+            total = sum((money(v) for v in proximas.loc[proximas['tipo'] == tipo, 'valor']), money(0))
+            st.metric(titulo, f"R$ {format_brl(total)}")
+        if not vencidas.empty:
+            with st.expander(f"Vencidos · {len(vencidas)}"):
+                _render_linhas_operacionais(vencidas, 'semanal_vencidos')
+        st.subheader("Próximos vencimentos")
+        _render_linhas_operacionais(proximas, 'semanal_pendentes')
+    else:
+        st.caption(f"{inicio_revisao:%d/%m} a {hoje:%d/%m} · pela data efetiva da baixa")
+        baixas = fetch_dataframe("""
+            SELECT l.*, c.nome AS cartao_nome
+            FROM lancamentos l
+            LEFT JOIN faturas f ON f.id = l.fatura_id
+            LEFT JOIN cartoes c ON c.id = f.cartao_id
+            WHERE l.pago = 1 AND COALESCE(l.eh_orcamento, 0) = 0
+              AND l.data_pagamento BETWEEN %s AND %s
+            ORDER BY l.data_pagamento DESC, l.id
+        """, (inicio_revisao, hoje), raise_on_error=True)
+        linhas = finance._consolidar_operacional(baixas, consolidar_cartao=True, hoje=hoje)
+        linhas = linhas.sort_values('data_pagamento', ascending=False, kind='stable')
+        for tipo, titulo in [('Despesa', 'Pago'), ('Entrada', 'Recebido')]:
+            total = sum((money(v) for v in linhas.loc[linhas['tipo'] == tipo, 'valor_pago']), money(0))
+            st.metric(titulo, f"R$ {format_brl(total)}")
+        _render_linhas_operacionais(linhas, 'semanal_baixas')
+
 elif menu == "🏠 Início":
     _referencia_cobertura()
     df_mes = _dados_mes()
-    limite_home = max(fim_periodo, data_contexto_ativo + datetime.timedelta(days=45))
-    df_home = _dados_operacionais(limite_home)
+    df_home = _dados_operacionais(df_mes)
 
     # Cabeçalho orientado a contexto, não a análise.
     st.markdown(
@@ -3266,12 +1940,8 @@ elif menu == "🏠 Início":
         a_pagar = float(desp[pd.to_numeric(desp['pago'], errors='coerce').fillna(0).astype(int)==0]['valor'].sum())
         resultado_atual = recebido - pago
 
-        # A Home olha além da borda do mês: no fim de setembro, por exemplo,
-        # a próxima renda de 05/10 precisa aparecer. O resumo mensal continua
-        # restrito ao mês selecionado; apenas orientação, alertas e timeline
-        # usam uma janela curta para frente.
+        # Orientação e alertas usam o mesmo mês selecionado dos lançamentos.
         data_ref = data_contexto_ativo
-        limite_home = max(fim_periodo, data_ref + datetime.timedelta(days=45))
         df_janela = df_home
 
         ops_home = _consolidar_operacional(df_janela, consolidar_cartao=True) if not df_janela.empty else pd.DataFrame()
@@ -3495,7 +2165,7 @@ elif menu == "📝 Lançamentos":
             st.error('Uma data futura deve ser agendada, não marcada como realizada.')
         else:
             comp_id = requisicao
-            quantidade = 60 if rec_label=='Repete todo mês' else int(parcelas)
+            quantidade = 1 if rec_label=='Repete todo mês' else int(parcelas)
             valores = split_total(val,quantidade) if base_valor=='Total da compra' else [money(val)]*quantidade
             try:
                 with transaction() as cur:
@@ -3503,6 +2173,11 @@ elif menu == "📝 Lançamentos":
                     if forma_pgto=='Crédito' and cartao_id is None:
                         cur.execute('INSERT INTO cartoes(nome,dia_fechamento,dia_vencimento) VALUES (%s,%s,%s) ON CONFLICT(nome) DO UPDATE SET nome=EXCLUDED.nome RETURNING id',(nome_cartao.strip(),fechamento,vencimento))
                         cartao_id = cur.fetchone()[0]
+                    if rec_label=='Repete todo mês':
+                        cur.execute('''INSERT INTO series_manuais(compra_id,tipo,categoria,subgrupo,descricao,valor,inicio,dia,forma_pagamento,prioridade)
+                            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING''',
+                            (comp_id,tipo,categoria,subgrupo or None,descricao.strip(),money(val),dt_vencimento,dt_vencimento.day,forma_pgto,prioridade))
+                        cur.execute('INSERT INTO series_manuais_geradas(compra_id,competencia) VALUES (%s,%s) ON CONFLICT DO NOTHING',(comp_id,dt_vencimento.replace(day=1)))
                     for i,v in enumerate(valores):
                         data_v = (pd.Timestamp(dt_vencimento)+pd.DateOffset(months=i)).date()
                         competencia = data_ref if forma_pgto=='Crédito' else (pd.Timestamp(data_ref)+pd.DateOffset(months=i)).date()
@@ -3529,11 +2204,8 @@ elif menu == "📊 Fluxo e Prioridades":
     df_todos_fluxo = fetch_dataframe("SELECT * FROM lancamentos WHERE data_vencimento >= %s AND data_vencimento < %s ORDER BY data_vencimento ASC", (inicio_periodo, fim_periodo))
     df = df_todos_fluxo.copy()
 
-    # A linha do tempo continua 15 dias no período seguinte. Isso mantém visível a
-    # próxima janela financeira (ex.: fim de setembro → renda do início de outubro)
-    # sem misturar esses lançamentos nas ferramentas avançadas do mês selecionado.
-    fim_contexto_fluxo = fim_periodo + datetime.timedelta(days=15)
-    df_contexto_fluxo = _dados_operacionais(fim_contexto_fluxo)
+    # A linha do tempo respeita o mês selecionado, inclusive após reorganizar.
+    df_contexto_fluxo = _dados_operacionais(df)
     tab_fluxo = st.container()
 
     with tab_fluxo:
@@ -3589,53 +2261,22 @@ elif menu == "📊 Fluxo e Prioridades":
             st.caption("Edição estrutural, séries, exclusões e ferramentas técnicas ficam fora do uso diário.")
 
             with st.expander("••• Ferramentas avançadas", expanded=False):
-                # -----------------------------------------------------------
-                # CONSOLIDAÇÃO (feita sobre TODO o mês, ANTES de qualquer filtro).
-                #
-                # CORREÇÃO: antes, a consolidação de Cartão de Crédito/Plantões
-                # rodava sobre o resultado JÁ FILTRADO por Tipo/Categoria. Se você
-                # deixasse (mesmo sem querer) um filtro de categoria ativo, marcar
-                # a linha "Fatura Consolidada" como paga só dava baixa nas compras
-                # daquela categoria filtrada -- as demais compras de crédito
-                # continuavam pago=0 no banco, e reapareciam como pendentes no
-                # Demonstrativo (que não tem filtro nenhum), mesmo você tendo
-                # "marcado tudo como pago" aqui. Agora a consolidação usa SEMPRE
-                # o mês inteiro (df_base), então marcar Pago sempre baixa 100%
-                # das compras reais, e o filtro só decide o que aparece na TELA.
-                # -----------------------------------------------------------
-                df_base = df.copy()
-                df_base['ids_alvo'] = df_base['id'].astype(str)
-
-                df_individuais = df_base.copy()
-                df_consolidado = df_base.copy()
-                st.caption('Editor de registros individuais. Faturas são pagas na linha do tempo; encargos e descontos ficam em ajustes separados.')
-
-                # -----------------------------------------------------------
-                # FILTROS (aplicados por cima do dataframe já consolidado).
-                # As linhas consolidadas (Fatura/Plantões) ficam ISENTAS do filtro
-                # de categoria -- elas representam várias categorias ao mesmo tempo,
-                # então filtrar por categoria não deveria fazê-las sumir da tela
-                # (o que também contribuía pra confusão de "sumiu, então já paguei
-                # tudo"). Elas continuam respeitando o filtro de Tipo normalmente.
-                # -----------------------------------------------------------
+                st.caption('Registros individuais. Faturas são pagas na linha do tempo; encargos e descontos pertencem à baixa.')
                 st.subheader("🔍 Filtros")
                 c_filt1, c_filt2 = st.columns(2)
-                tipos_disp = df_individuais['tipo'].unique().tolist()
+                tipos_disp = df['tipo'].unique().tolist()
                 with c_filt1: sel_tipo = st.multiselect("Filtrar por Tipo", tipos_disp, placeholder="Todos os Tipos")
                 tipos_filtro = sel_tipo if sel_tipo else tipos_disp
-                cat_disp = df_individuais[df_individuais['tipo'].isin(tipos_filtro)]['categoria'].unique().tolist()
+                cat_disp = df[df['tipo'].isin(tipos_filtro)]['categoria'].unique().tolist()
                 with c_filt2: sel_cat = st.multiselect("Filtrar por Categoria", cat_disp, placeholder="Todas as Categorias")
                 cat_filtro = sel_cat if sel_cat else cat_disp
-
-                eh_dummy = df_consolidado['id'].astype(str).isin(['-1']) | df_consolidado['id'].astype(str).str.startswith('plantao_')
-                mask_individuais_filtro = (~eh_dummy) & df_consolidado['tipo'].isin(tipos_filtro) & df_consolidado['categoria'].isin(cat_filtro)
-                mask_dummy_filtro = eh_dummy & df_consolidado['tipo'].isin(tipos_filtro)
-                df_view = df_consolidado[mask_individuais_filtro | mask_dummy_filtro].copy()
+                df_view = df[df['tipo'].isin(tipos_filtro) & df['categoria'].isin(cat_filtro)].copy()
 
                 df_view['id'] = df_view['id'].astype(str)
                 df_view['ordem_pri'] = df_view['prioridade'].map(prioridades_map).fillna(2)
                 df_view = df_view.sort_values(['data_vencimento', 'ordem_pri']).reset_index(drop=True)
                 df_view['Pago'] = df_view['pago'].astype(bool)
+                df_view.loc[df_view['pago'] == 0, 'valor_pago'] = float('nan')
                 df_view['Data'] = pd.to_datetime(df_view['data_vencimento']).dt.date
                 df_view['Data Pagamento'] = pd.to_datetime(df_view['data_pagamento'], errors='coerce').dt.date
 
@@ -3656,7 +2297,7 @@ elif menu == "📊 Fluxo e Prioridades":
 
                 st.markdown(
                     "*Edite **Planejado** e **Pago/Recebido** separadamente. "
-                    "Ao marcar **Pago**, se o valor real estiver 0/vazio, o app usa automaticamente o Planejado. "
+                    "Ao marcar **Pago**, o campo real vazio usa o Planejado; zero digitado é preservado. "
                     "Se o real for diferente, informe o valor recebido/pago e o Planejado será preservado.*"
                 )
                 edit_df = st.data_editor(
@@ -3664,10 +2305,10 @@ elif menu == "📊 Fluxo e Prioridades":
                     use_container_width=True, hide_index=True,
                     column_config={
                         "🗑️ Excluir": st.column_config.SelectboxColumn("Excluir", options=["", "Este", "Este e Futuros"], width="small"),
-                        "Data": st.column_config.DateColumn("Vencimento", format="DD/MM/YYYY"),
+                        "Data": st.column_config.DateColumn("Vencimento", format="DD/MM/YYYY", required=True),
                         "Data Pagamento": st.column_config.DateColumn("Pago em", format="DD/MM/YYYY"),
                         "Alerta": st.column_config.TextColumn("Status", disabled=True),
-                        "valor": st.column_config.NumberColumn("Planejado", format="%.2f"),
+                        "valor": st.column_config.NumberColumn("Planejado", format="%.2f", min_value=0.0, required=True),
                         "valor_pago": st.column_config.NumberColumn("Pago/Recebido", format="%.2f"),
                         "prioridade": st.column_config.SelectboxColumn("Prioridade", options=["Alta 🔴", "Média 🟡", "Baixa 🟢"]),
                         "Desc. Exibição": st.column_config.TextColumn("Descrição", disabled=False)
@@ -3682,9 +2323,10 @@ elif menu == "📊 Fluxo e Prioridades":
                         with transaction() as cur:
                             for i, row in edit_df.iterrows():
                                 orig_row = df_view.loc[i]
-                                id_s = str(orig_row['id'])
                                 novo_pago = 1 if bool(row['Pago']) else 0
-                                novo_valor = float_seguro(row.get('valor'))
+                                if pd.isna(row.get('valor')):
+                                    raise ValueError('Informe o valor planejado; use zero somente se for intencional.')
+                                novo_valor = float(finance.money(row['valor']))
                                 novo_valor_pago = resolver_valor_real(
                                     novo_pago,
                                     novo_valor,
@@ -3703,8 +2345,7 @@ elif menu == "📊 Fluxo e Prioridades":
                                     nova_data_pgto = None
 
                                 desc_editada = str(row['Desc. Exibição']) != str(orig_row['Desc. Exibição'])
-                                nova_desc = str(row['Desc. Exibição']).strip() if desc_editada else orig_row['descricao']
-                                tupla_ids_reais = tuple(map(int, orig_row['ids_alvo'].split(',')))
+                                nova_desc = ('' if pd.isna(row['Desc. Exibição']) else str(row['Desc. Exibição']).strip()) if desc_editada else orig_row['descricao']
                                 excluir_futuros = row['🗑️ Excluir'] == "Este e Futuros"
                                 excluir_algo = row['🗑️ Excluir'] in ("Este", "Este e Futuros")
                                 data_pgto_mudou = nova_data_pgto != orig_data_pgto
@@ -3720,55 +2361,13 @@ elif menu == "📊 Fluxo e Prioridades":
                                 )
                                 if not mudou:
                                     continue
-                                if orig_row.get('forma_pagamento') == 'Crédito' and (novo_pago != int_seguro(orig_row.get('pago')) or novo_valor_pago != orig_valor_pago):
-                                    raise ValueError('Pague ou estorne compras no crédito pela linha do tempo da fatura.')
-
-                                if excluir_algo:
-                                    if id_s == '-1':
-                                        st.warning("Cartões consolidados não podem ser apagados aqui.")
-                                    elif id_s.startswith('plantao_'):
-                                        cur.execute("DELETE FROM lancamentos WHERE id IN %s", (tupla_ids_reais,))
-                                    elif excluir_futuros:
-                                        cur.execute("DELETE FROM lancamentos WHERE compra_id = %s AND data_vencimento >= %s", (orig_row['compra_id'], orig_row['data_vencimento']))
-                                    else:
-                                        cur.execute("DELETE FROM lancamentos WHERE id = %s", (tupla_ids_reais[0],))
-                                    continue
-
-                                if id_s == '-1' or id_s.startswith('plantao_'):
-                                    # Pagamento consolidado é aplicado às linhas reais; o trigger
-                                    # sincroniza data_pagamento e a tabela pagamentos para cada uma.
-                                    cur.execute(
-                                        "UPDATE lancamentos SET pago=%s, data_pagamento=%s WHERE id IN %s",
-                                        (novo_pago, nova_data_pgto, tupla_ids_reais)
-                                    )
-                                    if novo_pago == 1:
-                                        # Se o usuário deixou o real em 0/vazio, resolver_valor_real() já
-                                        # trouxe o total planejado. Se digitou outro valor, distribuímos
-                                        # esse realizado entre as linhas reais sem tocar no planejamento.
-                                        cur.execute("SELECT id, COALESCE(valor,0) FROM lancamentos WHERE id IN %s ORDER BY id", (tupla_ids_reais,))
-                                        linhas_grupo = cur.fetchall()
-                                        pesos = [max(float_seguro(v), 0.0) for _, v in linhas_grupo]
-                                        soma_pesos = sum(pesos)
-                                        if soma_pesos <= 0 and linhas_grupo:
-                                            pesos = [1.0] * len(linhas_grupo)
-                                            soma_pesos = float(len(linhas_grupo))
-                                        acumulado_real = 0.0
-                                        for pos_g, ((id_g, _), peso_g) in enumerate(zip(linhas_grupo, pesos)):
-                                            if pos_g == len(linhas_grupo) - 1:
-                                                valor_real_g = round(novo_valor_pago - acumulado_real, 2)
-                                            else:
-                                                valor_real_g = round(novo_valor_pago * peso_g / soma_pesos, 2)
-                                                acumulado_real = round(acumulado_real + valor_real_g, 2)
-                                            cur.execute("UPDATE lancamentos SET valor_pago=%s, data_pagamento=%s WHERE id=%s", (valor_real_g, nova_data_pgto, int(id_g)))
-                                    if abs(novo_valor - orig_valor) > 0.004:
-                                        id_alvo_planejado = int(tupla_ids_reais[-1])
-                                        cur.execute("UPDATE lancamentos SET valor = valor + %s WHERE id = %s", (novo_valor - orig_valor, id_alvo_planejado))
-                                    continue
-
-                                cur.execute(
-                                    "UPDATE lancamentos SET pago=%s, prioridade=%s, descricao=%s, valor=%s, valor_pago=%s, data_vencimento=%s, data_pagamento=%s WHERE id=%s",
-                                    (novo_pago, row['prioridade'], nova_desc, novo_valor, novo_valor_pago, row['Data'], nova_data_pgto, tupla_ids_reais[0])
-                                )
+                                from operations import quick_edit
+                                quick_edit(cur, orig_row, {
+                                    'pago': novo_pago, 'valor': novo_valor,
+                                    'valor_pago': novo_valor_pago, 'data_pagamento': nova_data_pgto,
+                                    'data_vencimento': row['Data'], 'descricao': nova_desc,
+                                    'prioridade': row['prioridade'],
+                                }, delete=excluir_algo, future=excluir_futuros)
                     except Exception as e:
                         st.error(f"Alterações canceladas; nenhuma edição parcial foi aplicada: {e}")
                     else:
@@ -3797,7 +2396,7 @@ elif menu == "📊 Fluxo e Prioridades":
 
                 st.divider()
                 st.subheader("✏️ Alterar lançamento e série")
-                mask_individuais = (~df['forma_pagamento'].isin(['Crédito'])) & (~(df['tipo'] == 'Entrada') & ~df['descricao'].str.contains('Plantão', na=False))
+                mask_individuais = (~df['forma_pagamento'].isin(['Crédito'])) & (~df['descricao'].str.match(r'(?i)^plant[ãa]o\s', na=False)) & (df['pago'] == 0)
                 df_edit = df[mask_individuais].copy() if not df.empty else df
                 opcoes = {r['id']: f"{pd.to_datetime(r['data_vencimento']).strftime('%d/%m/%Y')} | {r['descricao']} (R$ {format_brl(r['valor'])})" for _, r in df_edit.iterrows()}
                 sel_id = st.selectbox("Lançamento:", options=[None] + list(opcoes.keys()), format_func=lambda x: "Selecione..." if x is None else opcoes[x])
@@ -3829,9 +2428,15 @@ elif menu == "📊 Fluxo e Prioridades":
                             else:
                                 try:
                                     with transaction() as cur:
-                                        cur.execute("UPDATE lancamentos SET tipo=%s, categoria=%s, subgrupo=%s, descricao=%s, valor=%s, data_vencimento=%s, forma_pagamento=%s, data_competencia=COALESCE(data_competencia,%s) WHERE id=%s", (e_tipo, e_cat, e_sub, e_desc, v_final, e_data, e_forma, e_data, int(sel_id)))
-                                        if e_escopo != "Apenas neste lançamento":
-                                            cur.execute("UPDATE lancamentos SET tipo=%s, categoria=%s, subgrupo=%s, descricao=%s, valor=%s, forma_pagamento=%s WHERE compra_id=%s AND data_vencimento > %s AND id != %s", (e_tipo, e_cat, e_sub, e_desc, v_final, e_forma, r_sel['compra_id'], r_sel['data_vencimento'], int(sel_id)))
+                                        from operations import lock_entry, change_series
+                                        current = lock_entry(cur, int(sel_id), int(r_sel['versao']))
+                                        if e_forma != r_sel['forma_pagamento'] and (e_forma == 'Crédito' or r_sel['forma_pagamento'] == 'Crédito'):
+                                            raise ValueError('Cadastre compras no cartão em Novo lançamento, vinculando o cartão e a fatura.')
+                                        change_series(cur, current, {
+                                            'tipo':e_tipo, 'categoria':e_cat, 'subgrupo':e_sub,
+                                            'descricao':e_desc, 'valor':v_final, 'data_vencimento':e_data,
+                                            'forma_pagamento':e_forma,
+                                        }, future=e_escopo != 'Apenas neste lançamento')
                                 except Exception as e:
                                     st.error(f"Mudança estrutural cancelada; nenhuma alteração parcial foi aplicada: {e}")
                                 else:
@@ -3878,7 +2483,7 @@ elif menu == "📑 Demonstrativo":
     df = _dados_mes()
     unidades = _planejamento_unidades(df, ano_selecionado, mes_selecionado)
     resumo = _planejamento_resumo(df, ano_selecionado, mes_selecionado, unidades=unidades)
-    orcamentos_plan = _planejamento_orcamentos(df, ano_selecionado, mes_selecionado)
+    orcamentos_plan = _planejamento_orcamentos(df, ano_selecionado, mes_selecionado, unidades=unidades)
     dividas_plan = _planejamento_dividas()
 
     tab_visao, tab_cat, tab_div = st.tabs(["Visão geral", "Categorias", "Dívidas"])
@@ -4009,7 +2614,7 @@ elif menu == "📑 Demonstrativo":
                         mm = atual_df[(atual_df['categoria']==escolha[0]) & (atual_df['_sub']==escolha[1])]
                         if not mm.empty:
                             atual = float(mm.iloc[0]['valor_planejado'])
-                    valor_orc = st.number_input("Orçamento do mês", min_value=0.0, step=50.0, value=float(atual), key=f"plan2_orc_val_{escolha[0]}_{escolha[1]}")
+                    valor_orc = st.number_input("Orçamento do mês", min_value=0.0, step=50.0, value=float(atual), key=f"plan2_orc_val_{ano_selecionado}_{mes_selecionado}_{escolha[0]}_{escolha[1]}")
                     st.caption("Use R$ 0 para remover o orçamento. O realizado continuará sendo acompanhado normalmente.")
                     if st.button("Salvar orçamento", type="primary", key="plan2_orc_salvar"):
                         _salvar_orcamento_categoria(ano_selecionado, mes_selecionado, escolha[0], escolha[1], valor_orc)
@@ -4054,8 +2659,8 @@ elif menu == "📑 Demonstrativo":
                 sel = st.selectbox('Dívida', [None] + list(op), format_func=lambda z: 'Selecione...' if z is None else op[z], key='plan2_div_sel')
                 if sel:
                     lr = dividas_plan[dividas_plan['compra_id'] == sel].iloc[0]
-                    cred = st.text_input('Credor', value=lr['credor'] if pd.notna(lr.get('credor')) else '', key='plan2_div_credor')
-                    taxa = st.number_input('Taxa mensal (%)', min_value=0.0, step=.1, value=float(lr['taxa_juros_mensal']) if pd.notna(lr.get('taxa_juros_mensal')) else 0.0, key='plan2_div_taxa')
+                    cred = st.text_input('Credor', value=lr['credor'] if pd.notna(lr.get('credor')) else '', key=f"plan2_div_credor_{sel}")
+                    taxa = st.number_input('Taxa mensal (%)', min_value=0.0, step=.1, value=float(lr['taxa_juros_mensal']) if pd.notna(lr.get('taxa_juros_mensal')) else 0.0, key=f"plan2_div_taxa_{sel}")
                     if st.button('Salvar informações', type='primary', key='plan2_div_save'):
                         execute_query("INSERT INTO info_dividas (compra_id,credor,taxa_juros_mensal) VALUES (%s,%s,%s) ON CONFLICT (compra_id) DO UPDATE SET credor=EXCLUDED.credor,taxa_juros_mensal=EXCLUDED.taxa_juros_mensal", (sel, cred.strip() or None, taxa if taxa > 0 else None))
                         flash('success', 'Informações salvas.')
@@ -4076,9 +2681,9 @@ elif menu == "📈 Balanço Anual":
     if anos.empty: render_empty_state('Ainda não há histórico anual', 'Registre movimentações em mais períodos para comparar o ano.', '○')
     else:
         lista=anos['ano'].astype(int).tolist(); ano_balanco=st.selectbox('Ano',lista,index=0)
-        for m in range(1,13): processar_recorrencias_lazy(m,ano_balanco)
+        processar_recorrencias_periodos([(m,ano_balanco) for m in range(1,13)])
         ia,fa=limites_ano(ano_balanco)
-        dfy=fetch_dataframe("SELECT * FROM lancamentos WHERE (pago=1 AND data_pagamento >= %s AND data_pagamento < %s) OR (pago=0 AND data_vencimento >= %s AND data_vencimento < %s)",(ia,fa,ia,fa))
+        dfy=fetch_dataframe("SELECT * FROM lancamentos WHERE (pago=1 AND data_pagamento <= CURRENT_DATE AND data_pagamento >= %s AND data_pagamento < %s) OR (pago=0 AND data_vencimento >= %s AND data_vencimento < %s)",(ia,fa,ia,fa))
         if dfy.empty: render_empty_state('Nenhuma movimentação neste ano', 'Escolha outro ano ou registre novos lançamentos.', '○')
         else:
             dfy['valor']=pd.to_numeric(dfy['valor'],errors='coerce').fillna(0); dfy['valor_pago']=pd.to_numeric(dfy['valor_pago'],errors='coerce').fillna(0)
@@ -4093,7 +2698,7 @@ elif menu == "📈 Balanço Anual":
             mens['Resultado']=mens['Entrada']-mens['Despesa']; mens['Mês']=mens['mes_num'].apply(lambda m:meses[m-1][:3])
             te=float(mens['Entrada'].sum()); td=float(mens['Despesa'].sum()); res=te-td; margem=res/te*100 if te else 0
             # comparação ano anterior
-            ip,fp=limites_ano(ano_balanco-1); prev=fetch_dataframe("SELECT tipo,valor,valor_pago,pago FROM lancamentos WHERE (pago=1 AND data_pagamento >= %s AND data_pagamento < %s) OR (pago=0 AND data_vencimento >= %s AND data_vencimento < %s)",(ip,fp,ip,fp))
+            ip,fp=limites_ano(ano_balanco-1); prev=fetch_dataframe("SELECT tipo,valor,valor_pago,pago FROM lancamentos WHERE (pago=1 AND data_pagamento <= CURRENT_DATE AND data_pagamento >= %s AND data_pagamento < %s) OR (pago=0 AND data_vencimento >= %s AND data_vencimento < %s)",(ip,fp,ip,fp))
             pe=pdv=pr=0.0
             if not prev.empty:
                 prev['valor']=pd.to_numeric(prev['valor'],errors='coerce').fillna(0); prev['valor_pago']=pd.to_numeric(prev['valor_pago'],errors='coerce').fillna(0)
@@ -4102,41 +2707,40 @@ elif menu == "📈 Balanço Anual":
                 pdv=_total_despesa_projetada(prev); pr=pe-pdv
             def delta(cur,ant): return f"{((cur/ant)-1)*100:+.1f}% vs {ano_balanco-1}" if ant else None
             q1,q2,q3,q4=st.columns(4); q1.metric('Receita',f"R$ {format_brl(te)}",delta(te,pe)); q2.metric('Despesa',f"R$ {format_brl(td)}",delta(td,pdv),delta_color='inverse'); q3.metric('Resultado',f"R$ {format_brl(res)}",delta(res,pr)); q4.metric('Margem',f"{margem:.1f}%")
-            st.subheader('Resultado mês a mês'); fig=px.bar(mens,x='Mês',y='Resultado',labels={'Resultado':'R$'}); st.plotly_chart(aplicar_tema_grafico(fig),use_container_width=True)
-            st.subheader('Receitas x despesas'); fig2=px.bar(mens,x='Mês',y=['Entrada','Despesa'],barmode='group'); st.plotly_chart(aplicar_tema_grafico(fig2),use_container_width=True)
+            st.subheader('Resultado mês a mês'); fig=px.bar(mens,x='Mês',y='Resultado',labels={'Resultado':'R$'}); st.plotly_chart(aplicar_tema_grafico(fig),use_container_width=True,key="finance_chart_1")
+            st.subheader('Receitas x despesas'); fig2=px.bar(mens,x='Mês',y=['Entrada','Despesa'],barmode='group'); st.plotly_chart(aplicar_tema_grafico(fig2),use_container_width=True,key="finance_chart_2")
             mens['Acumulado'] = mens['Resultado'].cumsum()
             with st.expander('📈 Análises anuais adicionais'):
                 st.subheader('Fluxo acumulado')
                 fig_acum=px.area(mens,x='Mês',y='Acumulado',markers=True,labels={'Acumulado':'R$'})
-                st.plotly_chart(aplicar_tema_grafico(fig_acum),use_container_width=True)
+                st.plotly_chart(aplicar_tema_grafico(fig_acum),use_container_width=True,key="finance_chart_3")
                 ca1,ca2=st.columns(2)
                 gasto_cat=dfy[dfy['tipo']=='Despesa'].groupby('categoria')['h'].sum().sort_values().reset_index()
                 with ca1:
                     st.subheader('Distribuição por categoria')
                     if not gasto_cat.empty:
                         fig_cat=px.bar(gasto_cat,x='h',y='categoria',orientation='h',labels={'h':'R$','categoria':''})
-                        st.plotly_chart(aplicar_tema_grafico(fig_cat),use_container_width=True)
+                        st.plotly_chart(aplicar_tema_grafico(fig_cat),use_container_width=True,key="finance_chart_4")
                 with ca2:
                     st.subheader('Maiores centros de custo (subgrupos)')
                     gasto_sub=dfy[dfy['tipo']=='Despesa'].groupby('subgrupo',dropna=False)['h'].sum().sort_values().tail(12).reset_index()
                     gasto_sub['subgrupo']=gasto_sub['subgrupo'].fillna('Geral')
                     if not gasto_sub.empty:
                         fig_sub=px.bar(gasto_sub,x='h',y='subgrupo',orientation='h',labels={'h':'R$','subgrupo':''})
-                        st.plotly_chart(aplicar_tema_grafico(fig_sub),use_container_width=True)
+                        st.plotly_chart(aplicar_tema_grafico(fig_sub),use_container_width=True,key="finance_chart_5")
             gasto=dfy[dfy['tipo']=='Despesa'].groupby('categoria')['h'].sum().sort_values().tail(12).reset_index();
             if not gasto.empty:
-                st.subheader('Maiores centros de custo'); fig3=px.bar(gasto,x='h',y='categoria',orientation='h',labels={'h':'R$','categoria':''}); st.plotly_chart(aplicar_tema_grafico(fig3),use_container_width=True)
+                st.subheader('Maiores centros de custo'); fig3=px.bar(gasto,x='h',y='categoria',orientation='h',labels={'h':'R$','categoria':''}); st.plotly_chart(aplicar_tema_grafico(fig3),use_container_width=True,key="finance_chart_6")
 
 # -----------------------------------------------------------------
 # DÍVIDAS
 # -----------------------------------------------------------------
 elif menu == "💳 Dívidas":
     cabecalho_pagina("💳 Dívidas", "Quanto falta, quanto pesa neste mês e quantos plantões isso representa.", "dividas")
-    dd=fetch_dataframe("""SELECT compra_id,categoria,subgrupo,MIN(descricao) descricao,SUM(valor) valor_total,SUM(CASE WHEN pago=1 THEN valor_pago ELSE 0 END) valor_pago_total,MAX(total_parcelas) total_parcelas,SUM(CASE WHEN pago=1 THEN 1 ELSE 0 END) parcelas_pagas,MIN(data_vencimento) data_inicio,MAX(data_vencimento) data_fim,MIN(CASE WHEN pago=0 THEN data_vencimento END) proxima_parcela FROM lancamentos WHERE tipo='Despesa' AND total_parcelas>1 AND total_parcelas!=999 AND compra_id IS NOT NULL GROUP BY compra_id,categoria,subgrupo ORDER BY data_fim""")
+    dd=_planejamento_dividas()
     if dd.empty: st.info('Nenhuma dívida parcelada encontrada.')
     else:
-        info=fetch_dataframe('SELECT * FROM info_dividas'); dd=dd.merge(info,on='compra_id',how='left'); dd['valor_total']=dd['valor_total'].astype(float); dd['valor_pago_total']=dd['valor_pago_total'].astype(float); dd['saldo']=dd['valor_total']-dd['valor_pago_total']
-        total=float(dd['saldo'].clip(lower=0).sum()); ativos=int((dd['saldo']>.01).sum()); rest=int((dd['total_parcelas']-dd['parcelas_pagas']).clip(lower=0).sum()); vm,np=calcular_valor_medio_plantao(hoje)
+        total=float(dd['saldo'].clip(lower=0).sum()); ativos=int((dd['saldo']>.01).sum()); rest=int(dd['parcelas_restantes'].sum()); vm,np=calcular_valor_medio_plantao(hoje)
         mesdf=_dados_mes(); renda=float(mesdf[mesdf['tipo']=='Entrada'].apply(lambda r:float(r['valor_pago']) if int_seguro(r.get('pago'))==1 else float(r['valor']),axis=1).sum()) if not mesdf.empty else 0
         parcela_mes=float(mesdf[(mesdf['tipo']=='Despesa')&(mesdf['total_parcelas']>1)&(mesdf['total_parcelas']!=999)].apply(lambda r:float(r['valor_pago']) if int_seguro(r.get('pago'))==1 else float(r['valor']),axis=1).sum()) if not mesdf.empty else 0
         compromet=parcela_mes/renda*100 if renda else 0
@@ -4238,11 +2842,11 @@ elif menu == "💰 Rendas":
                     if c3.button('Excluir fonte',key=delete_key):
                         st.session_state['income2_delete_key']=f['key']
                     if st.session_state.get('income2_delete_key')==f['key']:
-                        st.warning(f'Excluir esta fonte também apaga da agenda os plantões de {hoje:%d/%m/%Y} em diante. Plantões anteriores e lançamentos que não são plantões serão preservados. A exclusão ficará no histórico.')
+                        st.warning(f'Excluir esta fonte também apaga da agenda os plantões de {hoje:%d/%m/%Y} em diante. Plantões anteriores e lançamentos que não são plantões serão preservados. Recebimentos confirmados serão preservados. A exclusão ficará no histórico.')
                         yes,no=st.columns(2)
                         if yes.button('Confirmar exclusão da fonte',key=delete_key+'_confirm'):
                             from operations import delete_income_source
-                            with transaction() as cur:
+                            with ui_transaction() as cur:
                                 deleted=delete_income_source(cur,f['categoria'],f['subgrupo'],hoje)
                             invalidar_caches_estruturais()
                             st.session_state.pop('income2_delete_key',None)
@@ -4257,7 +2861,7 @@ elif menu == "💰 Rendas":
                         tipo_atual=f['modalidade'] if f['modalidade'] in tipos else 'Variável'
                         ee=st.checkbox('Gestão de plantões',value=bool(f['especializada']),key=f"income2_edit_shifts_{f['id']}",help='O valor da renda vem exclusivamente da agenda.')
                         with st.form(f"income2_edit_form_{f['id']}"):
-                            st.caption('Alterar o dia ou os meses até receber reorganiza as pendências com vencimento no mês atual e seguintes. Recebimentos concluídos e pendências de meses anteriores são preservados.')
+                            st.caption('Alterar o dia, o prazo ou o valor padrão atualiza as previsões do mês atual e seguintes. Recebidos, meses anteriores e exceções individuais são preservados.')
                             e1,e2=st.columns([1.2,1])
                             em=e1.selectbox('Tipo da renda',tipos,index=tipos.index(tipo_atual))
                             e3,e4,e5=st.columns(3)
@@ -4271,7 +2875,7 @@ elif menu == "💰 Rendas":
                             if salvar:
                                 rec=1 if em in ('Mensal','Variável') and ev>0 and not ee else 0
                                 from operations import edit_income_source
-                                with transaction() as cur:
+                                with ui_transaction() as cur:
                                     reagendados=edit_income_source(cur,int(f['id']),ev if ev>0 else None,int(ed),int(ea),rec,1 if ee else 0,em,hoje)
                                 invalidar_caches_estruturais()
                                 st.session_state.pop(f"rec_processado_{mes_selecionado}_{ano_selecionado}",None)
@@ -4321,119 +2925,12 @@ elif menu == "💰 Rendas":
 # PLANTÕES — modo especializado de Rendas
 # -----------------------------------------------------------------
 elif menu == "🏥 Escala de Plantões":
-    top_back,top_title=st.columns([1.1,4.9],vertical_alignment="center")
-    if top_back.button("← Rendas",key="back_rendas_v2",use_container_width=True): st.session_state.pop("rendas_fonte_filtro",None); st.session_state.menu_atual="💰 Rendas"; st.rerun()
-    with top_title: st.markdown("<div class='income2-title' style='font-size:1.55rem'>Gestão de plantões</div><div class='income2-sub'>Modo especializado para escala, produção e previsão de pagamento.</div>",unsafe_allow_html=True)
-    render_periodo_topo("plantoes")
-    tab_cal,tab_add,tab_prod,tab_ger=st.tabs(["📅 Escala","➕ Adicionar","📊 Produção","⚙️ Gerenciar"])
-    df_t=fetch_dataframe("SELECT * FROM lancamentos WHERE tipo='Entrada' AND descricao LIKE 'Plantão %'")
-    fonte_especial=st.session_state.get('rendas_fonte_filtro')
-    if not df_t.empty:
-        df_t['d_p']=pd.to_datetime(df_t['data_competencia'].fillna(df_t['data_vencimento']),errors='coerce').dt.date
-        if fonte_especial:
-            df_t=df_t[df_t['subgrupo'].fillna('').astype(str)==str(fonte_especial)].copy()
-            st.caption(f"Fonte ativa: {fonte_especial}")
-    with tab_cal:
-        c1,c2=st.columns(2); cal_mes=c1.selectbox('Mês',range(1,13),format_func=lambda x:meses[x-1],index=mes_selecionado-1,key='plant_cal_mes'); anos_cal=list(range(hoje.year-2,hoje.year+4)); cal_ano=c2.selectbox('Ano',anos_cal,index=anos_cal.index(ano_selecionado) if ano_selecionado in anos_cal else 2,key='plant_cal_ano')
-        dm=df_t[(pd.to_datetime(df_t['d_p']).dt.month==cal_mes)&(pd.to_datetime(df_t['d_p']).dt.year==cal_ano)].copy() if not df_t.empty else pd.DataFrame()
-        heads=st.columns(7)
-        for i,dn in enumerate(['Seg','Ter','Qua','Qui','Sex','Sáb','Dom']): heads[i].markdown(f"<div style='text-align:center;color:var(--text-muted);font-size:.75rem;font-weight:600'>{dn}</div>",unsafe_allow_html=True)
-        for week in calendar.monthcalendar(cal_ano,cal_mes):
-            cols=st.columns(7)
-            for i,day in enumerate(week):
-                if day:
-                    cd=datetime.date(cal_ano,cal_mes,day); shifts=dm[dm['d_p']==cd] if not dm.empty else pd.DataFrame(); txt='' if shifts.empty else '<br>'.join([f"🏥 {x}" for x in shifts['subgrupo'].fillna('Local').astype(str).tolist()[:3]])
-                    cols[i].markdown(f"<div class='ux-card' style='min-height:88px;padding:.45rem'><b>{day}</b><br><span style='font-size:.7rem'>{txt}</span></div>",unsafe_allow_html=True)
-        if not dm.empty:
-            dias=sorted(dm['d_p'].unique()); dia_det=st.selectbox('Ver detalhes do dia',dias,format_func=lambda d:pd.to_datetime(d).strftime('%d/%m/%Y'))
-            for _,r in dm[dm['d_p']==dia_det].iterrows():
-                st.markdown(f"<div class='ux-row'>🏥 <b>{r['subgrupo']}</b> · R$ {format_brl(r['valor'])} · recebe {pd.to_datetime(r['data_vencimento']).strftime('%d/%m')}</div>",unsafe_allow_html=True)
-    with tab_add:
-        modo=st.radio('Modo',['Dia específico','Plantões fixos na semana'],horizontal=True)
-        defs_plant=fetch_dataframe("SELECT subgrupo FROM categorias_personalizadas WHERE tipo='Entrada' AND COALESCE(is_producao_variavel,0)=1 AND COALESCE(subgrupo,'')<>'' ORDER BY subgrupo"); locais=sorted(defs_plant['subgrupo'].dropna().astype(str).unique().tolist()) if not defs_plant.empty else []
-        if not locais: st.warning('Ative o modo Plantões em uma fonte de renda antes de cadastrar a escala.')
-        else:
-            loc_default=locais.index(fonte_especial) if fonte_especial in locais else 0; loc=st.selectbox('Local',locais,index=loc_default); defaults={'v':1000.0,'m':1,'d':10}; res=fetch_dataframe("SELECT valor_padrao,atraso_meses,dia_pagamento FROM categorias_personalizadas WHERE subgrupo=%s AND tipo='Entrada' LIMIT 1",(loc,))
-            if not res.empty:
-                if pd.notna(res.iloc[0]['valor_padrao']): defaults['v']=float(res.iloc[0]['valor_padrao'])
-                if pd.notna(res.iloc[0]['atraso_meses']): defaults['m']=int(res.iloc[0]['atraso_meses'])
-                if pd.notna(res.iloc[0]['dia_pagamento']): defaults['d']=int(res.iloc[0]['dia_pagamento'])
-            a,b=st.columns(2); valor=a.number_input('Valor (R$)',value=defaults['v']); atraso=b.number_input('Recebe quantos meses depois?',0,6,defaults['m']); dia_pg=b.number_input('Dia do pagamento',1,31,defaults['d'])
-            if modo=='Dia específico': data_p=a.date_input('Data do plantão',value=data_contexto_ativo); dias_sem=None; repetir=1
-            else: dias_sem=a.multiselect('Dias da semana',range(7),format_func=lambda x:['Seg','Ter','Qua','Qui','Sex','Sáb','Dom'][x]); repetir=a.number_input('Repetir por meses',1,24,6); data_p=None
-            if st.button('Registrar plantão',type='primary',use_container_width=True):
-                src_def=fetch_dataframe("SELECT categoria FROM categorias_personalizadas WHERE tipo='Entrada' AND COALESCE(is_producao_variavel,0)=1 AND subgrupo=%s LIMIT 1",(loc,)); cat=(str(src_def.iloc[0]['categoria']) if not src_def.empty else 'Rendas'); regs=[]
-                datas=[]
-                if modo=='Dia específico': datas=[data_p]
-                else:
-                    for off in range(int(repetir)):
-                        ma=(mes_selecionado+off-1)%12+1; aa=ano_selecionado+(mes_selecionado+off-1)//12
-                        for d in range(1,calendar.monthrange(aa,ma)[1]+1):
-                            dt=datetime.date(aa,ma,d)
-                            if dt.weekday() in dias_sem: datas.append(dt)
-                for dt in datas:
-                    mf=(dt.month+int(atraso)-1)%12+1; af=dt.year+(dt.month+int(atraso)-1)//12; ds=min(int(dia_pg),calendar.monthrange(af,mf)[1]); venc=datetime.date(af,mf,ds)
-                    regs.append(('Entrada',cat,loc,f"Plantão {loc} ({dt.strftime('%d/%m/%Y')})",valor,venc,1,1,0,str(uuid.uuid4()),'Outros','Baixa 🟢',0.0,dt))
-                if regs: _inserir_plantoes(regs); flash('success','Escala processada. Plantões já existentes foram preservados.'); st.rerun()
-    with tab_prod:
-        dm=df_t[(pd.to_datetime(df_t['d_p']).dt.month==mes_selecionado)&(pd.to_datetime(df_t['d_p']).dt.year==ano_selecionado)].copy() if not df_t.empty else pd.DataFrame()
-        if dm.empty: st.info('Sem plantões no período ativo.')
-        else:
-            dm['valor']=pd.to_numeric(dm['valor'],errors='coerce').fillna(0); x1,x2,x3=st.columns(3); x1.metric('Plantões',len(dm)); x2.metric('Produção prevista',f"R$ {format_brl(dm['valor'].sum())}"); x3.metric('Média por plantão',f"R$ {format_brl(dm['valor'].mean())}")
-            by=dm.groupby('subgrupo')['valor'].agg(['count','sum']).sort_values('sum').reset_index(); fig=px.bar(by,x='sum',y='subgrupo',orientation='h',labels={'sum':'R$','subgrupo':''}); st.plotly_chart(aplicar_tema_grafico(fig),use_container_width=True)
-    with tab_ger:
-        with st.expander('📥 Importar CSV'):
-            st.caption("Colunas: data (DD/MM/AAAA), local e valor opcional. Importar novamente não duplica a mesma descrição de plantão.")
-            arq=st.file_uploader('CSV de plantões',type='csv',key='plant_csv')
-            if arq is not None:
-                try:
-                    imp=pd.read_csv(arq); imp.columns=[c.strip().lower() for c in imp.columns]; cd=next((c for c in imp if c in ('data','data_plantao','date')),None); cl=next((c for c in imp if c in ('local','hospital','subgrupo')),None); cv=next((c for c in imp if c in ('valor','value')),None)
-                    if not cd or not cl: st.error("O CSV precisa de 'data' e 'local'.")
-                    else:
-                        defs=fetch_dataframe("SELECT categoria,subgrupo,valor_padrao,atraso_meses,dia_pagamento FROM categorias_personalizadas WHERE tipo='Entrada' AND COALESCE(is_producao_variavel,0)=1"); exist=set(df_t['descricao'].tolist()) if not df_t.empty else set(); novos=[]; problemas=[]
-                        for _,r in imp.iterrows():
-                            try: dt=pd.to_datetime(str(r[cd]).strip(),format='%d/%m/%Y').date()
-                            except: problemas.append(str(r[cd])); continue
-                            loc=str(r[cl]).strip(); inf=defs[defs['subgrupo'].fillna('').str.strip().str.lower()==loc.lower()]
-                            if inf.empty: problemas.append(f'{loc} · local não cadastrado'); continue
-                            inf=inf.iloc[0]; desc=f"Plantão {inf['subgrupo']} ({dt.strftime('%d/%m/%Y')})"
-                            if desc in exist: continue
-                            val=parse_valor(r[cv]) if cv and pd.notna(r.get(cv)) else float_seguro(inf.get('valor_padrao'))
-                            if val<=0: problemas.append(f'{desc} · sem valor'); continue
-                            am=int(inf['atraso_meses']) if pd.notna(inf['atraso_meses']) else 1; dp=int(inf['dia_pagamento'] or 10); mf=(dt.month+am-1)%12+1; af=dt.year+(dt.month+am-1)//12; venc=datetime.date(af,mf,min(dp,calendar.monthrange(af,mf)[1])); novos.append(('Entrada',inf['categoria'],inf['subgrupo'],desc,val,venc,1,1,0,str(uuid.uuid4()),'Outros','Baixa 🟢',0.0,dt)); exist.add(desc)
-                        st.write(f"Novos: **{len(novos)}** · Problemas: **{len(problemas)}**")
-                        if problemas: st.caption('Problemas: '+', '.join(problemas[:10]))
-                        if novos and st.button('Confirmar importação',type='primary'): _inserir_plantoes(novos); flash('success','Importação concluída. Plantões já existentes foram preservados.'); st.rerun()
-                except Exception as e: st.error(f'Erro no CSV: {e}')
-        if df_t.empty: st.info('Sem plantões para gerenciar.')
-        else:
-            dm=df_t[(pd.to_datetime(df_t['d_p']).dt.month==mes_selecionado)&(pd.to_datetime(df_t['d_p']).dt.year==ano_selecionado)].copy()
-            if dm.empty: st.info('Sem plantões no período ativo.')
-            else:
-                locais_ger=sorted(dm['subgrupo'].dropna().astype(str).unique().tolist())
-                filtro_locais=st.multiselect('Filtrar por hospital/local',locais_ger,placeholder='Todos os locais',key='plant_ger_filtro')
-                if filtro_locais: dm=dm[dm['subgrupo'].astype(str).isin(filtro_locais)].copy()
-                dm=dm.sort_values('d_p').reset_index(drop=True); dm['Apagar']=False; dm['Data']=pd.to_datetime(dm['d_p']).dt.strftime('%d/%m/%Y'); ed=st.data_editor(dm[['id','Apagar','Data','subgrupo','valor']],hide_index=True,use_container_width=True,column_config={'id':st.column_config.NumberColumn(disabled=True),'valor':st.column_config.NumberColumn('Valor',format='R$ %.2f')})
-                st.caption('Alterações de valor atualizam automaticamente a previsão de renda. Plantões já recebidos preservam seus valores.')
-                if st.button('Salvar valores dos plantões',key='plant_save_values'):
-                    from operations import update_shift_values
-                    with transaction() as cur:
-                        changed=update_shift_values(cur,[(int(r['id']),r['valor']) for _,r in ed.iterrows()])
-                    flash('success',f'{changed} plantão(ões) atualizado(s). A previsão de renda acompanha os novos valores.')
-                    st.rerun()
-                conf=st.checkbox('Confirmo a exclusão dos itens marcados',key='conf_del_plant')
-                pb1,pb2=st.columns(2)
-                if pb1.button('Excluir selecionados',disabled=not conf,use_container_width=True):
-                    ids=[int(r['id']) for _,r in ed.iterrows() if r['Apagar']]
-                    if ids:
-                        with transaction() as cur: cur.execute('DELETE FROM lancamentos WHERE id = ANY(%s)',(ids,))
-                        flash('success',f'{len(ids)} plantão(ões) excluído(s).'); st.rerun()
-                conf_todos=pb2.checkbox('Confirmar apagar tudo listado',key='plant_del_all_conf')
-                if pb2.button('🚨 Apagar TUDO listado',disabled=not conf_todos,use_container_width=True):
-                    ids_todos=dm['id'].astype(int).tolist()
-                    if ids_todos:
-                        with transaction() as cur: cur.execute('DELETE FROM lancamentos WHERE id = ANY(%s)',(ids_todos,))
-                        flash('success',f'{len(ids_todos)} plantão(ões) listado(s) apagado(s).'); st.rerun()
+    from agenda_page import render_agenda
+    from shift_page import render_shift_page
+    agenda_tab,shift_tab=st.tabs(['Compromissos','Plantões e recebimentos'])
+    with agenda_tab:render_agenda(ano_selecionado,mes_selecionado,hoje)
+    with shift_tab:
+        render_shift_page(ano_selecionado,mes_selecionado,hoje,data_contexto_ativo,meses,render_periodo_topo,flash,parse_valor,aplicar_tema_grafico)
 
 # -----------------------------------------------------------------
 # MAIS — concentra recursos que não precisam competir na navegação diária
@@ -4515,8 +3012,9 @@ elif menu == "🔄 Recorrências":
     cabecalho_pagina("🔄 Recorrências", "Contas e receitas que o app gera automaticamente a cada mês.")
     if st.button("← Voltar para Mais", key="rec_back"): st.session_state.menu_atual='⚙️ Mais'; st.rerun()
     rec = fetch_dataframe("""SELECT id,tipo,categoria,subgrupo,valor_padrao,dia_pagamento,atraso_meses,data_inicio
-                              FROM categorias_personalizadas WHERE COALESCE(is_recorrente,0)=1
-                              ORDER BY tipo,categoria,subgrupo""")
+                              FROM categorias_personalizadas WHERE COALESCE(is_recorrente,0)=1 AND (data_fim IS NULL OR data_fim>=CURRENT_DATE)
+                              UNION ALL SELECT NULL,tipo,categoria,COALESCE(subgrupo,descricao),valor,dia,0,inicio FROM series_manuais
+                              WHERE fim IS NULL OR fim>=CURRENT_DATE ORDER BY tipo,categoria,subgrupo""")
     if rec.empty:
         render_empty_state("Nenhuma recorrência ativa", "Quando uma conta ou renda se repetir todo mês, ela aparecerá aqui.", "↻")
     else:
@@ -4556,12 +3054,12 @@ elif menu == "👤 Perfil e Preferências":
                 st.info('Outros temas ficam fora desta versão para evitar fragmentar a experiência visual.')
             elif nome_tab=='Preferências':
                 atual=preferencia_get('pagina_inicial','Início') or 'Início'
-                op=['Início','Fluxo','Planejamento','Rendas']
+                op=['Início','Fluxo','Planejamento','Rendas','Revisão semanal']
                 escolha=st.selectbox('Abrir o app em',op,index=op.index(atual) if atual in op else 0)
                 if st.button('Salvar preferência',type='primary',key='save_pref'):
                     preferencia_set('pagina_inicial',escolha); flash('success','Preferência salva. Ela vale para a próxima sessão.'); st.rerun()
             else:
-                protegido=bool(os.environ.get('APP_PASSWORD'))
+                protegido=bool(os.environ.get('APP_PASSWORD') or os.environ.get('APP_USERS_JSON'))
                 st.markdown(f"**Acesso por senha:** {'Ativo' if protegido else 'Não configurado'}")
                 st.caption('A senha continua sendo definida no ambiente de deploy; esta versão não altera o modelo de autenticação.')
                 if st.button('Encerrar sessão',key='logout_app'):
@@ -4652,16 +3150,24 @@ elif menu == "⚙️ Gerenciar Categorias":
         else:
             op={int(r['id']):f"{r['tipo']} · {r['categoria']} · {r['subgrupo'] if pd.notna(r['subgrupo']) and str(r['subgrupo']).strip() else 'Geral'}" for _,r in cfg.iterrows()}; sel=st.selectbox('Escolha o item',[None]+list(op),format_func=lambda x:'Selecione...' if x is None else op[x],key='cat_edit_sel')
             if sel:
-                r=cfg[cfg['id']==sel].iloc[0]; e1,e2=st.columns(2); cat=e1.text_input('Categoria',value=r['categoria'],key='cat_edit_cat'); sub=e2.text_input('Subgrupo',value=r['subgrupo'] if pd.notna(r['subgrupo']) else '',key='cat_edit_sub'); rec=st.checkbox('🔄 Repete todo mês',value=bool(r['is_recorrente']==1),key='cat_edit_rec'); efet=rec
+                r=cfg[cfg['id']==sel].iloc[0]; e1,e2=st.columns(2); cat=e1.text_input('Categoria',value=r['categoria'],key=f"cat_edit_cat_{sel}"); sub=e2.text_input('Subgrupo',value=r['subgrupo'] if pd.notna(r['subgrupo']) else '',key=f"cat_edit_sub_{sel}"); rec=st.checkbox('🔄 Repete todo mês',value=bool(r['is_recorrente']==1),key=f"cat_edit_rec_{sel}"); efet=rec
                 val=float(r['valor_padrao']) if pd.notna(r['valor_padrao']) else 0.0; atraso=int(r['atraso_meses']) if pd.notna(r['atraso_meses']) else 0; dia=int(r['dia_pagamento']) if pd.notna(r['dia_pagamento']) else 10
                 if r['tipo']=='Entrada' or efet:
-                    z1,z2,z3=st.columns(3); val=z1.number_input('Valor padrão',value=val,key='cat_edit_val'); atraso=z2.number_input('Atraso em meses',0,6,atraso,key='cat_edit_atraso'); dia=z3.number_input('Dia pagamento/vencimento',1,31,dia,key='cat_edit_dia')
+                    z1,z2,z3=st.columns(3); val=z1.number_input('Valor padrão',value=val,key=f"cat_edit_val_{sel}"); atraso=z2.number_input('Atraso em meses',0,6,atraso,key=f"cat_edit_atraso_{sel}"); dia=z3.number_input('Dia pagamento/vencimento',1,31,dia,key=f"cat_edit_dia_{sel}")
                 st.caption('Mudanças valem para novos lançamentos e recorrências; o histórico anterior é preservado.')
                 b1,b2=st.columns(2)
                 if b1.button('Salvar alterações',type='primary',use_container_width=True):
-                    execute_query("UPDATE categorias_personalizadas SET categoria=%s,subgrupo=%s,valor_padrao=%s,atraso_meses=%s,dia_pagamento=%s,is_recorrente=%s WHERE id=%s",(cat.strip(),sub.strip() or None,val if val>0 else None,atraso,dia,1 if efet else 0,int(sel))); invalidar_caches_estruturais(); flash('success','Categoria atualizada.'); st.rerun()
+                    from operations import edit_category
+                    with ui_transaction() as cur:
+                        edit_category(cur, int(sel), cat.strip(), sub.strip() or None, val if val>0 else None, atraso, dia, int(efet), hoje)
+                    invalidar_caches_estruturais(); flash('success','Categoria e previsões pendentes atualizadas.'); st.rerun()
                 confirmar=b2.checkbox('Confirmar exclusão',key='cat_del_confirm')
-                if b2.button('Excluir',disabled=not confirmar,use_container_width=True): execute_query('DELETE FROM categorias_personalizadas WHERE id=%s',(int(sel),)); invalidar_caches_estruturais(); flash('success','Categoria excluída.'); st.rerun()
+                if b2.button('Excluir',disabled=not confirmar,use_container_width=True):
+                    from operations import delete_income_source
+                    with ui_transaction() as cur:
+                        if r['tipo']=='Entrada': delete_income_source(cur,r['categoria'],r['subgrupo'],hoje)
+                        else: cur.execute('DELETE FROM categorias_personalizadas WHERE id=%s',(int(sel),))
+                    invalidar_caches_estruturais(); flash('success','Categoria excluída.'); st.rerun()
 
 # -----------------------------------------------------------------
 # BACKUP
@@ -4726,7 +3232,7 @@ elif menu == "🧰 Manutenção e Diagnóstico":
             st.dataframe(prov,hide_index=True,use_container_width=True); c=st.checkbox('Confirmo a exclusão permanente destes itens',key='maint_prov_conf')
             if st.button('Apagar itens listados',disabled=not c,key='maint_prov_del'):
                 ids=prov['id'].astype(int).tolist();
-                with transaction() as cur: cur.execute('DELETE FROM lancamentos WHERE id = ANY(%s)',(ids,))
+                with ui_transaction() as cur: cur.execute('DELETE FROM lancamentos WHERE id = ANY(%s)',(ids,))
                 flash('success',f'{len(ids)} item(ns) apagado(s).'); st.rerun()
     with st.expander('🧹 Corrigir descrições antigas duplicadas'):
         dup=fetch_dataframe(r"SELECT id,descricao FROM lancamentos WHERE descricao ~ '\(\d+/\d+\) \(\d+/\d+\)$' ORDER BY id")
@@ -4734,7 +3240,7 @@ elif menu == "🧰 Manutenção e Diagnóstico":
         else:
             prev=dup.copy(); prev['corrigida']=prev['descricao'].apply(lambda d:re.sub(r'(\s*\(\d+/\d+\))+$','',d).strip()); st.dataframe(prev,hide_index=True,use_container_width=True)
             if st.button('Corrigir todas',type='primary'):
-                with transaction() as cur:
+                with ui_transaction() as cur:
                     for _,r in dup.iterrows(): cur.execute('UPDATE lancamentos SET descricao=%s WHERE id=%s',(re.sub(r'(\s*\(\d+/\d+\))+$','',r['descricao']).strip(),int(r['id'])))
                 flash('success','Descrições corrigidas.'); st.rerun()
     with st.expander('🚨 Apagar histórico global de plantões'):
