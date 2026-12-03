@@ -410,9 +410,10 @@ st.sidebar.markdown("<div class='brand2-version'>Versão 2.0 · Beta</div>", uns
 st.sidebar.divider()
 
 if "menu_atual" not in st.session_state:
-    _paginas_inicio = {"Início":"🏠 Início", "Fluxo":"📊 Fluxo e Prioridades", "Planejamento":"📑 Demonstrativo", "Rendas":"💰 Rendas"}
+    _paginas_inicio = {"Revisão semanal":"📅 Revisão semanal", "Início":"🏠 Início", "Fluxo":"📊 Fluxo e Prioridades", "Planejamento":"📑 Demonstrativo", "Rendas":"💰 Rendas"}
     st.session_state.menu_atual = _paginas_inicio.get(preferencia_get('pagina_inicial','Início'), "🏠 Início")
 
+_nav_btn("📅 Revisão semanal", "nav_semanal", "📅 Revisão semanal")
 _nav_btn("🏠 Início", "nav_inicio", "🏠 Início")
 _nav_btn("📋 Fluxo", "nav_fluxo", "📊 Fluxo e Prioridades")
 _nav_btn("💡 Planejamento", "nav_planejamento", "📑 Demonstrativo")
@@ -426,7 +427,7 @@ if "sb_ano" not in st.session_state: st.session_state["sb_ano"] = hoje.year
 
 # No Planejamento 2.0 o período fica no cabeçalho, como no layout de produto.
 # Nas demais telas o controle lateral permanece para manter navegação rápida.
-if menu not in ("📑 Demonstrativo", "💰 Rendas"):
+if menu not in ("📑 Demonstrativo", "💰 Rendas", "📅 Revisão semanal"):
     st.sidebar.divider()
     st.sidebar.markdown("<div class='nav-eyebrow'>Período</div>", unsafe_allow_html=True)
     p1, p2, p3 = st.sidebar.columns([1, 3, 1])
@@ -631,7 +632,8 @@ def importar_backup(arquivo):
 
 # A interface de backup foi movida para a página dedicada em Configurações.
 
-periodos_recorrencia = [pd.Timestamp(ano_selecionado, mes_selecionado, 1) + pd.DateOffset(months=i) for i in range(3)]
+referencia_recorrencia = hoje if menu == "📅 Revisão semanal" else datetime.date(ano_selecionado, mes_selecionado, 1)
+periodos_recorrencia = [pd.Timestamp(referencia_recorrencia.replace(day=1)) + pd.DateOffset(months=i) for i in range(3)]
 processar_recorrencias_periodos([(p.month, p.year) for p in periodos_recorrencia])
 dia_maximo_alvo = calendar.monthrange(ano_selecionado, mes_selecionado)[1]
 data_contexto_ativo = datetime.date(ano_selecionado, mes_selecionado, min(hoje.day, dia_maximo_alvo))
@@ -1850,6 +1852,52 @@ if st.session_state.get('wizard_ativo'):
 # -----------------------------------------------------------------
 # INÍCIO
 # -----------------------------------------------------------------
+elif menu == "📅 Revisão semanal":
+    fim_janela = hoje + datetime.timedelta(days=13)
+    inicio_revisao = hoje - datetime.timedelta(days=6)
+    cabecalho_pagina("Revisão semanal", "")
+    st.caption("Confira no extrato o que foi pago e recebido. As baixas feitas no Fluxo aparecem aqui.")
+    modo = st.radio("Mostrar", ["Próximos 14 dias", "Baixas da semana"], horizontal=True)
+    if modo == "Próximos 14 dias":
+        st.caption(f"{hoje:%d/%m} a {fim_janela:%d/%m} · pelo vencimento")
+        pendentes = fetch_dataframe("""
+            SELECT l.*, c.nome AS cartao_nome
+            FROM lancamentos l
+            LEFT JOIN faturas f ON f.id = l.fatura_id
+            LEFT JOIN cartoes c ON c.id = f.cartao_id
+            WHERE l.pago = 0 AND COALESCE(l.eh_orcamento, 0) = 0
+              AND l.data_vencimento <= %s
+            ORDER BY l.data_vencimento, l.id
+        """, (fim_janela,), raise_on_error=True)
+        linhas = finance._consolidar_operacional(pendentes, consolidar_cartao=True, hoje=hoje)
+        vencidas = linhas[linhas['atrasado'].astype(bool)]
+        proximas = linhas[~linhas['atrasado'].astype(bool)].sort_values('data_vencimento', kind='stable')
+        for tipo, titulo in [('Despesa', 'A pagar'), ('Entrada', 'A receber')]:
+            total = sum((money(v) for v in proximas.loc[proximas['tipo'] == tipo, 'valor']), money(0))
+            st.metric(titulo, f"R$ {format_brl(total)}")
+        if not vencidas.empty:
+            with st.expander(f"Vencidos · {len(vencidas)}"):
+                _render_linhas_operacionais(vencidas, 'semanal_vencidos')
+        st.subheader("Próximos vencimentos")
+        _render_linhas_operacionais(proximas, 'semanal_pendentes')
+    else:
+        st.caption(f"{inicio_revisao:%d/%m} a {hoje:%d/%m} · pela data efetiva da baixa")
+        baixas = fetch_dataframe("""
+            SELECT l.*, c.nome AS cartao_nome
+            FROM lancamentos l
+            LEFT JOIN faturas f ON f.id = l.fatura_id
+            LEFT JOIN cartoes c ON c.id = f.cartao_id
+            WHERE l.pago = 1 AND COALESCE(l.eh_orcamento, 0) = 0
+              AND l.data_pagamento BETWEEN %s AND %s
+            ORDER BY l.data_pagamento DESC, l.id
+        """, (inicio_revisao, hoje), raise_on_error=True)
+        linhas = finance._consolidar_operacional(baixas, consolidar_cartao=True, hoje=hoje)
+        linhas = linhas.sort_values('data_pagamento', ascending=False, kind='stable')
+        for tipo, titulo in [('Despesa', 'Pago'), ('Entrada', 'Recebido')]:
+            total = sum((money(v) for v in linhas.loc[linhas['tipo'] == tipo, 'valor_pago']), money(0))
+            st.metric(titulo, f"R$ {format_brl(total)}")
+        _render_linhas_operacionais(linhas, 'semanal_baixas')
+
 elif menu == "🏠 Início":
     _referencia_cobertura()
     df_mes = _dados_mes()
@@ -3006,7 +3054,7 @@ elif menu == "👤 Perfil e Preferências":
                 st.info('Outros temas ficam fora desta versão para evitar fragmentar a experiência visual.')
             elif nome_tab=='Preferências':
                 atual=preferencia_get('pagina_inicial','Início') or 'Início'
-                op=['Início','Fluxo','Planejamento','Rendas']
+                op=['Início','Fluxo','Planejamento','Rendas','Revisão semanal']
                 escolha=st.selectbox('Abrir o app em',op,index=op.index(atual) if atual in op else 0)
                 if st.button('Salvar preferência',type='primary',key='save_pref'):
                     preferencia_set('pagina_inicial',escolha); flash('success','Preferência salva. Ela vale para a próxima sessão.'); st.rerun()
