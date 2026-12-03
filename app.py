@@ -1526,6 +1526,8 @@ def _planejamento_detalhes(row):
     key=request_key('plan-details',[ano_selecionado,mes_selecionado,row['categoria'],row['subgrupo']])
     if not st.toggle(f"Ver custos de {row['nome']}",key=key): return
     itens=row.get('itens',[])
+    if row.get('agrupa_subgrupos', False):
+        st.caption('Este teto inclui todos os gastos de Pets, inclusive os classificados em subcategorias.')
     if row['tem_orcamento']:
         st.caption(f"Planejado: orçamento definido de R$ {format_brl(row['planejado'])}. Esse limite não é a soma dos lançamentos.")
     else:
@@ -1548,7 +1550,10 @@ def _planejamento_detalhes(row):
             'Status':'Pago' if int_seguro(item.get('pago')) else ('Crédito a pagar' if item.get('forma_pagamento')=='Crédito' else 'Pendente'),
             'Previsto':f"R$ {format_brl(item['valor'])}",
             'No realizado':f'R$ {format_brl(realizado)}','Ainda previsto':f'R$ {format_brl(pendente)}'})
-    st.dataframe(pd.DataFrame(linhas),hide_index=True,use_container_width=True)
+    detalhes = pd.DataFrame(linhas)
+    if row.get('agrupa_subgrupos', False):
+        detalhes.insert(1, 'Subcategoria', [_sub_norm(item.get('subgrupo')) or 'Geral' for item in itens])
+    st.dataframe(detalhes,hide_index=True,use_container_width=True)
     st.markdown(f"**Realizado: R$ {format_brl(row['realizado'])} · Ainda previsto: R$ {format_brl(row['comprometido'])}**")
 
 
@@ -1573,9 +1578,20 @@ def _planejamento_unidades(df, ano=None, mes=None):
         chaves |= {(str(cat), _sub_norm(sub)) for cat, sub in orcs[['categoria','_sub']].itertuples(index=False, name=None)}
     if not cfg.empty:
         chaves |= {(str(cat), _sub_norm(sub)) for cat, sub in cfg[['categoria','subgrupo']].itertuples(index=False, name=None)}
+    # O teto geral de Pets abrange suas subcategorias, mas elas permanecem
+    # visíveis para análise e podem ter tetos próprios, dentro do teto geral.
+    teto_pets = not orcs.empty and bool(((orcs['categoria'] == 'Pets') & (orcs['_sub'] == '')).any())
     rows = []
     for cat, sub in sorted(chaves):
-        g = d[(d['categoria'] == cat) & (d['_sub'] == sub)] if not d.empty else pd.DataFrame()
+        agrupa_subgrupos = teto_pets and cat == 'Pets' and not sub
+        dentro_de_teto_geral = teto_pets and cat == 'Pets' and bool(sub)
+        if d.empty:
+            g = pd.DataFrame()
+        else:
+            match = d['categoria'] == cat
+            if not agrupa_subgrupos:
+                match &= d['_sub'] == sub
+            g = d[match]
         go = orcs[(orcs['categoria'] == cat) & (orcs['_sub'] == sub)] if not orcs.empty else pd.DataFrame()
         tem_orcamento = not go.empty
         planejado = float(pd.to_numeric(go['valor_planejado'], errors='coerce').fillna(0).sum()) if tem_orcamento else (float(pd.to_numeric(g['valor'], errors='coerce').fillna(0).sum()) if not g.empty else 0.0)
@@ -1588,15 +1604,16 @@ def _planejamento_unidades(df, ano=None, mes=None):
                 comprometido += pendente
         diferenca = realizado - planejado
         percentual = (realizado / planejado * 100.0) if planejado > 0 else (100.0 if realizado > 0 else 0.0)
-        rows.append({'categoria':cat,'subgrupo':sub,'nome':sub if sub else cat,'planejado':planejado,'realizado':realizado,'diferenca':diferenca,'percentual':percentual,'tem_orcamento':tem_orcamento,'comprometido':comprometido,'itens':g.to_dict('records') if not g.empty else []})
-    return pd.DataFrame(rows, columns=['categoria','subgrupo','nome','planejado','realizado','diferenca','percentual','tem_orcamento','comprometido','itens'])
+        rows.append({'categoria':cat,'subgrupo':sub,'nome':sub if sub else cat,'planejado':planejado,'realizado':realizado,'diferenca':diferenca,'percentual':percentual,'tem_orcamento':tem_orcamento,'comprometido':comprometido,'itens':g.to_dict('records') if not g.empty else [],'agrupa_subgrupos':agrupa_subgrupos,'dentro_de_teto_geral':dentro_de_teto_geral})
+    return pd.DataFrame(rows, columns=['categoria','subgrupo','nome','planejado','realizado','diferenca','percentual','tem_orcamento','comprometido','itens','agrupa_subgrupos','dentro_de_teto_geral'])
 
 
 def _planejamento_resumo(df, ano=None, mes=None, unidades=None):
     vazio = {'receita_planejada':0.0,'receita_realizada':0.0,'despesa_planejada':0.0,'despesa_realizada':0.0,'resultado_planejado':0.0,'resultado_realizado':0.0}
     base = df.copy() if df is not None else pd.DataFrame()
     unidades = unidades if unidades is not None else _planejamento_unidades(base, ano, mes)
-    desp_plan = float(unidades['planejado'].sum()) if not unidades.empty else 0.0
+    totais = unidades if unidades.empty else unidades[~unidades['dentro_de_teto_geral']]
+    desp_plan = float(totais['planejado'].sum()) if not totais.empty else 0.0
     if base.empty:
         base = pd.DataFrame(columns=['tipo','valor','valor_pago','pago'])
     base['valor'] = pd.to_numeric(base['valor'], errors='coerce').fillna(0.0)
@@ -1607,7 +1624,7 @@ def _planejamento_resumo(df, ano=None, mes=None, unidades=None):
     rec_plan = float(entradas['valor'].sum())
     caixa = _dados_caixa()
     rec_real = float(caixa.loc[caixa['tipo']=='Entrada','valor_pago'].sum())
-    desp_real = float(unidades['realizado'].sum()) if not unidades.empty else 0.0
+    desp_real = float(totais['realizado'].sum()) if not totais.empty else 0.0
     return {'receita_planejada':rec_plan,'receita_realizada':rec_real,'despesa_planejada':desp_plan,'despesa_realizada':desp_real,'resultado_planejado':rec_plan-desp_plan,'resultado_realizado':rec_real-desp_real}
 
 
@@ -2520,7 +2537,7 @@ elif menu == "📑 Demonstrativo":
         else:
             # Prioriza estouros, categorias perto do limite e depois maiores diferenças absolutas.
             if not unidades.empty:
-                desvios = unidades.copy()
+                desvios = unidades[~unidades['dentro_de_teto_geral'] | unidades['tem_orcamento']].copy()
                 # A visão geral não chama de "desvio" uma categoria que ainda nem teve gasto.
                 # Priorizamos o que já está acontecendo: estouros, proximidade do orçamento e uso relevante.
                 desvios = desvios[(desvios['realizado'] > 0.01) | (desvios['percentual'] >= 80)].copy()
@@ -3214,7 +3231,8 @@ elif menu == "🧰 Manutenção e Diagnóstico":
                    COALESCE(SUM(CASE WHEN l.tipo='Despesa' AND l.pago=1 THEN l.valor_pago ELSE 0 END),0) realizado
             FROM orcamentos_categorias o
             LEFT JOIN lancamentos l ON l.categoria=o.categoria
-              AND COALESCE(l.subgrupo,'')=COALESCE(o.subgrupo,'')
+              AND (COALESCE(l.subgrupo,'')=COALESCE(o.subgrupo,'')
+                   OR (o.categoria='Pets' AND COALESCE(o.subgrupo,'')=''))
               AND l.data_vencimento >= o.competencia
               AND l.data_vencimento < (o.competencia + INTERVAL '1 month')
             WHERE o.competencia=%s
